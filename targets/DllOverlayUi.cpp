@@ -1,4 +1,5 @@
 #include "DllOverlayUi.hpp"
+#include "DllRtHazard.hpp"
 #include "ProcessManager.hpp"
 #include "Constants.hpp"
 
@@ -52,6 +53,8 @@ void InitializeDirectX ( IDirect3DDevice9 *device )
 
 void InvalidateDeviceObjects()
 {
+    DllRtHazard::invalidate();
+
     if ( ! initalizedDirectX )
         return;
 
@@ -63,6 +66,8 @@ void InvalidateDeviceObjects()
 // Note: this is called on the SAME thread as the main application thread
 void __attribute__ ((noinline)) PresentFrameBegin ( IDirect3DDevice9 *device )
 {
+    DllRtHazard::install ( device );
+
     if ( ! initalizedDirectX )
         InitializeDirectX ( device );
 
