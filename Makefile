@@ -342,7 +342,7 @@ reset-proto:
 depend: version proto
 	$(make_depend)
 
-.depend_$(BRANCH): $(NON_GEN_SRCS) $(NON_GEN_HEADERS)
+.depend_$(BRANCH): scripts/make_protocol $(NON_GEN_SRCS) $(NON_GEN_HEADERS)
 	$(make_version)
 	$(make_protocol)
 	$(make_depend)

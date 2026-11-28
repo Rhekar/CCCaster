@@ -67,7 +67,7 @@ MainUi::MainUi() : _updater ( this )
 void MainUi::netplay ( RunFuncPtr run )
 {
     ConsoleUi::Prompt *menu = new ConsoleUi::Prompt ( ConsoleUi::Prompt::String,
-            "Enter/paste a code or <ip>:<port> to join, or a port to host:" );
+            "Enter/paste a code, <ip>:<port>, or [IPv6]:<port> to join, or a port to host:" );
 
     _ui->pushRight ( menu, { 1, 0 } ); // Expand width
 

@@ -91,7 +91,8 @@ rm -f $DIR/tmp*
 
 
 # Check if we should regenerate protocol
-if [ "$SHOULD_REGEN" = "1" ] || [ ! -f "$DIR/Protocol.include.hpp" ]       \
+if [ "$SHOULD_REGEN" = "1" ] || [ "$0" -nt "$DIR/Protocol.inlineimpl.hpp" ] \
+                             || [ ! -f "$DIR/Protocol.include.hpp" ]       \
                              || [ ! -f "$DIR/Protocol.inlineimpl.hpp" ]        \
                              || [ ! -f "$DIR/Protocol.switchdecode.hpp" ]  \
                              || [ ! -f "$DIR/Protocol.switchstring.hpp" ]; then
@@ -110,7 +111,7 @@ if [ "$SHOULD_REGEN" = "1" ] || [ ! -f "$DIR/Protocol.include.hpp" ]       \
   grep --extended-regexp "$REGEX" "$@" | grep --invert-match "no-clone" \
     | sed -E \
       's/^(.+\.hpp):[a-z]+ ([A-Za-z0-9]+) .+$$/\
-inline MsgPtr \2::clone() const { MsgPtr msg ( new \2 ( *this ) ); msg->invalidate(); return msg; }/' \
+MsgPtr \2::clone() const { MsgPtr msg ( new \2 ( *this ) ); msg->invalidate(); return msg; }/' \
     | sort \
     | uniq \
     >> $DIR/Protocol.inlineimpl.hpp
@@ -118,7 +119,7 @@ inline MsgPtr \2::clone() const { MsgPtr msg ( new \2 ( *this ) ); msg->invalida
   grep --extended-regexp "$REGEX" "$@" | grep --invert-match "no-type" \
     | sed -E \
       's/^(.+\.hpp):[a-z]+ ([A-Za-z0-9]+) .+$$/\
-inline MsgType \2::getMsgType() const { return MsgType::\2; }/' \
+MsgType \2::getMsgType() const { return MsgType::\2; }/' \
     | sort \
     | uniq \
     >> $DIR/Protocol.inlineimpl.hpp

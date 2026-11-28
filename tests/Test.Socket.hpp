@@ -61,8 +61,8 @@ struct BaseTestSocket : public Socket::Owner, public Timer::Owner
 };
 
 
-#define TEST_CONNECT(T, LOSS, FAIL, KEEP_ALIVE, TIMEOUT)                                                            \
-    TEST ( T, Connect ) {                                                                                           \
+#define TEST_CONNECT(T, NAME, HOST, LOSS, FAIL, KEEP_ALIVE, TIMEOUT)                                                            \
+    TEST ( T, NAME ) {                                                                                           \
         static int done = 0;                                                                                        \
         done = 0;                                                                                                   \
         struct TestSocket : public BaseTestSocket<T, KEEP_ALIVE, TIMEOUT> {                                         \
@@ -93,7 +93,7 @@ struct BaseTestSocket : public Socket::Owner, public Timer::Owner
         TimerManager::get().initialize();                                                                           \
         SocketManager::get().initialize();                                                                          \
         TestSocket server ( 0 );                                                                                    \
-        TestSocket client ( "127.0.0.1", server.socket->address.port );                                             \
+        TestSocket client ( HOST, server.socket->address.port );                                             \
         EventManager::get().start();                                                                                \
         EXPECT_TRUE ( server.socket.get() );                                                                        \
         if ( server.socket.get() )                                                                                  \

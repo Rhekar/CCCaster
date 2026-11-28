@@ -2,6 +2,7 @@
 #include "TcpSocket.hpp"
 #include "UdpSocket.hpp"
 #include "Logger.hpp"
+#include "Exceptions.hpp"
 
 #include <ws2tcpip.h>
 #include <fstream>
@@ -147,9 +148,6 @@ SmartSocket::SmartSocket ( Owner *owner, uint16_t port, Socket::Protocol protoco
 
     _state = State::Listening;
 
-    _vpsAddress = relayServers.cbegin();
-    _vpsSocket = TcpSocket::connect ( this, *_vpsAddress, true ); // Raw socket
-
     try
     {
         // Listen for direct connections at the same time
@@ -167,7 +165,23 @@ SmartSocket::SmartSocket ( Owner *owner, uint16_t port, Socket::Protocol protoco
         LOG ( "Failed to bind directSocket to port %u", port );
     }
 
-    _tunSocket = UdpSocket::listen ( this, 0 );
+    for ( _vpsAddress = relayServers.cbegin(); _vpsAddress != relayServers.cend(); ++_vpsAddress )
+    {
+        try
+        {
+            _tunSocket = UdpSocket::listen ( this, 0 );
+            _vpsSocket = TcpSocket::connect ( this, *_vpsAddress, true );
+            break;
+        }
+        catch ( const Exception& exc )
+        {
+            _tunSocket.reset();
+            LOG ( "Failed to start relay hosting: %s", exc );
+        }
+    }
+
+    if ( !_directSocket && !_vpsSocket )
+        THROW_EXCEPTION ( "No direct listener or relay", "Could not start hosting!" );
 }
 
 SmartSocket::SmartSocket ( Owner *owner, const IpAddrPort& address, Socket::Protocol protocol, bool forceTun )
@@ -182,6 +196,11 @@ SmartSocket::SmartSocket ( Owner *owner, const IpAddrPort& address, Socket::Prot
 
     if ( forceTun )
     {
+        if ( !address.isV4 )
+            THROW_EXCEPTION ( "IPv6 relay requested", "IPv6 endpoints require a direct connection." );
+        if ( relayServers.empty() )
+            THROW_EXCEPTION ( "No relay servers configured", "No relay servers configured!" );
+
         _vpsAddress = relayServers.cbegin();
         _vpsSocket = TcpSocket::connect ( this, *_vpsAddress, true );
         return;
@@ -270,8 +289,8 @@ void SmartSocket::socketDisconnected ( Socket *socket )
     {
         _directSocket.reset();
     }
-    else if ( socket == _directSocket.get() && ( isConnecting() ||
-                                                 ( isConnected() && !gotGoodRead() ) ) )
+    else if ( socket == _directSocket.get() && address.isV4 && !relayServers.empty()
+              && ( isConnecting() || ( isConnected() && !gotGoodRead() ) ) )
     {
         LOG_SMART_SOCKET ( this, "Switching to UDP tunnel" );
 
@@ -283,7 +302,7 @@ void SmartSocket::socketDisconnected ( Socket *socket )
         if ( owner )
             ( ( SmartSocket::Owner * ) owner )->smartSocketSwitchedToUDP ( this );
     }
-    else if ( ( socket == _directSocket.get() && isConnected() && gotGoodRead() ) || socket == _tunSocket.get() )
+    else if ( socket == _directSocket.get() || socket == _tunSocket.get() )
     {
         LOG_SMART_SOCKET ( this, "Tunnel socket disconnected" );
 
@@ -527,14 +546,14 @@ SocketPtr SmartSocket::listenUDP ( Owner *owner, uint16_t port )
 
 SocketPtr SmartSocket::connectTCP ( Owner *owner, const IpAddrPort& address, bool forceTunnel )
 {
-    const string addr = getAddrFromSockAddr ( address.getAddrInfo()->ai_addr ); // Resolve IP address first
-    return SocketPtr ( new SmartSocket ( owner, { addr, address.port }, Socket::Protocol::TCP, forceTunnel ) );
+    const IpAddrPort resolved ( address.getAddrInfo()->ai_addr );
+    return SocketPtr ( new SmartSocket ( owner, resolved, Socket::Protocol::TCP, forceTunnel ) );
 }
 
 SocketPtr SmartSocket::connectUDP ( Owner *owner, const IpAddrPort& address, bool forceTunnel )
 {
-    const string addr = getAddrFromSockAddr ( address.getAddrInfo()->ai_addr ); // Resolve IP address first
-    return SocketPtr ( new SmartSocket ( owner, { addr, address.port }, Socket::Protocol::UDP, forceTunnel ) );
+    const IpAddrPort resolved ( address.getAddrInfo()->ai_addr );
+    return SocketPtr ( new SmartSocket ( owner, resolved, Socket::Protocol::UDP, forceTunnel ) );
 }
 
 bool SmartSocket::isTunnel() const

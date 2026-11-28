@@ -60,6 +60,7 @@ UdpSocket::UdpSocket ( Socket::Owner *owner, const SocketShareData& data )
     ASSERT ( data.info->iSocketType == SOCK_DGRAM );
     ASSERT ( data.info->iProtocol == IPPROTO_UDP );
 
+    _ipv6Socket = data.info->iAddressFamily == AF_INET6;
     _fd = WSASocket ( data.info->iAddressFamily, SOCK_DGRAM, IPPROTO_UDP, data.info.get(), 0, 0 );
 
     if ( ( SOCKET ) _fd == INVALID_SOCKET )

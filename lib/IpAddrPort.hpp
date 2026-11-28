@@ -32,7 +32,8 @@ public:
     uint8_t isV4 = true;
 
     IpAddrPort ( const char *addr, uint16_t port ) : IpAddrPort ( std::string ( addr ), port ) {}
-    IpAddrPort ( const std::string& addr, uint16_t port ) : addr ( addr ), port ( port ) {}
+    IpAddrPort ( const std::string& addr, uint16_t port )
+        : addr ( addr ), port ( port ), isV4 ( addr.find ( ':' ) == std::string::npos ) {}
 
     IpAddrPort ( const char *addrPort ) : IpAddrPort ( std::string ( addrPort ) ) {}
     IpAddrPort ( const std::string& addrPort );
@@ -65,6 +66,7 @@ public:
     {
         addr.clear();
         port = 0;
+        isV4 = true;
         invalidate();
     }
 
@@ -73,7 +75,11 @@ public:
         if ( empty() )
             return "";
         std::stringstream ss;
-        ss << addr << ':' << port;
+        if ( addr.find ( ':' ) != std::string::npos )
+            ss << '[' << addr << ']';
+        else
+            ss << addr;
+        ss << ':' << port;
         return ss.str();
     }
 
@@ -82,7 +88,7 @@ public:
         if ( empty() )
             return "";
         static char buffer[256];
-        std::snprintf ( buffer, sizeof ( buffer ), "%s:%u", addr.c_str(), port );
+        std::snprintf ( buffer, sizeof ( buffer ), "%s", IpAddrPort::str().c_str() );
         return buffer;
     }
 

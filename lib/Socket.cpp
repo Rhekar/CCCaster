@@ -69,34 +69,68 @@ void Socket::init()
     WinException exc;
     shared_ptr<addrinfo> addrInfo;
 
-    // TODO proper binding of IPv6 interfaces
-    if ( isClient() && isUDP() )
+    const bool wildcardListener = !isClient() && address.addr.empty();
+    if ( isClient() )
     {
-        // For client UDP sockets, bind to any available local port
-        addrInfo = getAddrInfo ( "", 0, true, true );
+        const auto& remote = address.getAddrInfo();
+        if ( isUDP() )
+            addrInfo = getAddrInfo ( "", 0, remote->ai_family == AF_INET, true );
+        else
+            addrInfo = remote;
+    }
+    else if ( wildcardListener )
+    {
+        try
+        {
+            addrInfo = getAddrInfo ( "", address.port, false, true );
+        }
+        catch ( const WinException& )
+        {
+            addrInfo = getAddrInfo ( "", address.port, true, true );
+        }
     }
     else
-    {
-        // Otherwise bind to the given address and port
-        addrInfo = getAddrInfo ( address.addr, address.port, true, isServer() || isUDP() );
-    }
+        addrInfo = getAddrInfo ( address.addr, address.port, address.isV4, true );
 
     addrinfo *res = addrInfo.get();
+    const int socketType = isTCP() ? SOCK_STREAM : SOCK_DGRAM;
+    const int socketProtocol = isTCP() ? IPPROTO_TCP : IPPROTO_UDP;
 
-    for ( ; res; res = res->ai_next )
+    while ( res )
     {
-        if ( isTCP() )
-            _fd = ::socket ( res->ai_family, SOCK_STREAM, IPPROTO_TCP );
-        else
-            _fd = ::socket ( res->ai_family, SOCK_DGRAM, IPPROTO_UDP );
+        _fd = ::socket ( res->ai_family, socketType, socketProtocol );
 
         if ( ( SOCKET ) _fd == INVALID_SOCKET )
         {
             exc = WinException ( WSAGetLastError(), "socket failed", ERROR_NETWORK_GENERIC );
             _fd = 0;
+        }
+        else if ( wildcardListener && res->ai_family == AF_INET6 )
+        {
+            const DWORD v6Only = 0;
+            if ( setsockopt ( _fd, IPPROTO_IPV6, IPV6_V6ONLY,
+                              reinterpret_cast<const char *> ( &v6Only ), sizeof ( v6Only ) ) == SOCKET_ERROR )
+            {
+                exc = WinException ( WSAGetLastError(), "IPV6_V6ONLY failed", ERROR_NETWORK_GENERIC );
+                closesocket ( _fd );
+                _fd = 0;
+            }
+        }
+
+        if ( !_fd )
+        {
             LOG_SOCKET ( this, "%s", exc );
+            if ( wildcardListener && res->ai_family == AF_INET6 )
+            {
+                addrInfo = getAddrInfo ( "", address.port, true, true );
+                res = addrInfo.get();
+            }
+            else
+                res = res->ai_next;
             continue;
         }
+
+        _ipv6Socket = res->ai_family == AF_INET6;
 
         if ( enableForceReusePort && ( isServer() || isUDP() ) )
         {
@@ -130,8 +164,10 @@ void Socket::init()
                     LOG_SOCKET ( this, "%s", exc );
                     closesocket ( _fd );
                     _fd = 0;
+                    res = res->ai_next;
                     continue;
                 }
+                break;
             }
             else
             {
@@ -141,6 +177,7 @@ void Socket::init()
                     LOG_SOCKET ( this, "%s", exc );
                     closesocket ( _fd );
                     _fd = 0;
+                    res = res->ai_next;
                     continue;
                 }
 
@@ -156,6 +193,7 @@ void Socket::init()
                 LOG_SOCKET ( this, "%s", exc );
                 closesocket ( _fd );
                 _fd = 0;
+                res = res->ai_next;
                 continue;
             }
 
@@ -181,17 +219,8 @@ void Socket::init()
     // Update the address to resolve hostname
     if ( !address.empty() && _state != State::Listening )
     {
-        if ( isTCP() && res )
-        {
-            address.addr = getAddrFromSockAddr ( res->ai_addr );
-            address.invalidate();
-        }
-        else
-        {
-            addrInfo = address.getAddrInfo();
-            address.addr = getAddrFromSockAddr ( addrInfo->ai_addr );
-            address.invalidate();
-        }
+        const addrinfo *remote = isTCP() ? res : address.getAddrInfo().get();
+        address = IpAddrPort ( remote->ai_addr );
     }
 
     // Update the local port if bound to any available port
@@ -211,6 +240,22 @@ void Socket::init()
         address.port = getPortFromSockAddr ( ( sockaddr * ) &sas );
         address.invalidate();
     }
+}
+
+static int sendDatagram ( SOCKET fd, bool ipv6Socket, const char *buffer, size_t len, const IpAddrPort& address )
+{
+    const auto& destination = address.getAddrInfo();
+    if ( ipv6Socket && destination->ai_family == AF_INET )
+    {
+        const auto& in = *reinterpret_cast<const sockaddr_in *> ( destination->ai_addr );
+        sockaddr_in6 mapped = {};
+        mapped.sin6_family = AF_INET6;
+        mapped.sin6_port = in.sin_port;
+        mapped.sin6_addr.s6_addr[10] = mapped.sin6_addr.s6_addr[11] = 0xff;
+        memcpy ( mapped.sin6_addr.s6_addr + 12, &in.sin_addr, sizeof ( in.sin_addr ) );
+        return ::sendto ( fd, buffer, len, 0, reinterpret_cast<const sockaddr *> ( &mapped ), sizeof ( mapped ) );
+    }
+    return ::sendto ( fd, buffer, len, 0, destination->ai_addr, destination->ai_addrlen );
 }
 
 bool Socket::send ( const char *buffer, size_t len )
@@ -239,8 +284,7 @@ bool Socket::send ( const char *buffer, size_t len )
         else
         {
             LOG_SOCKET ( this, "sendto ( [ %u bytes ], '%s' )", len, address );
-            sentBytes = ::sendto ( _fd, buffer, len, 0,
-                                   address.getAddrInfo()->ai_addr, address.getAddrInfo()->ai_addrlen );
+            sentBytes = sendDatagram ( _fd, _ipv6Socket, buffer, len, address );
         }
 
         if ( sentBytes == SOCKET_ERROR )
@@ -289,8 +333,7 @@ bool Socket::send ( const char *buffer, size_t len, const IpAddrPort& address )
     while ( totalBytes < len || len == 0 )
     {
         LOG_SOCKET ( this, "sendto ( [ %u bytes ], '%s' )", len, address );
-        int sentBytes = ::sendto ( _fd, buffer, len, 0,
-                                   address.getAddrInfo()->ai_addr, address.getAddrInfo()->ai_addrlen );
+        int sentBytes = sendDatagram ( _fd, _ipv6Socket, buffer, len, address );
 
         if ( sentBytes == SOCKET_ERROR )
         {

@@ -155,6 +155,7 @@ protected:
 
     // Underlying socket fd
     int _fd = 0;
+    bool _ipv6Socket = false;
 
     // Initial connect timeout
     uint64_t _connectTimeout = DEFAULT_CONNECT_TIMEOUT;

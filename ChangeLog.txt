@@ -11,6 +11,7 @@ v3.1.009 (BLEEDING)
 - Remove a stupid sleep in the original code.
 - Fix a crash when launching without a sound device
 - Improve caster performance
+- Ipv6 support
 
 v3.1.008
 - Display fps value as a rolling average, no more flickering

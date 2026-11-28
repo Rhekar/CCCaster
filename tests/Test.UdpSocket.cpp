@@ -14,7 +14,9 @@ using namespace std;
 #define LONG_TIMEOUT    ( 120 * 1000 )
 
 
-TEST_CONNECT                ( UdpSocket, PACKET_LOSS, CHECK_SUM_FAIL, LONG_TIMEOUT, LONG_TIMEOUT )
+TEST_CONNECT                ( UdpSocket, Connect, "127.0.0.1", PACKET_LOSS, CHECK_SUM_FAIL, LONG_TIMEOUT, LONG_TIMEOUT )
+
+TEST_CONNECT                ( UdpSocket, ConnectIPv6, "::1", 0, 0, 0, 1000 )
 
 TEST_TIMEOUT                ( UdpSocket, 0, 0, 1000, 1000 )
 

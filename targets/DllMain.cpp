@@ -1471,9 +1471,7 @@ struct DllMain
             case ClientMode::Host:
                 if ( msg->getMsgType() == MsgType::IpAddrPort && socket == dataSocket.get() )
                 {
-                    clientServerAddr = msg->getAs<IpAddrPort>();
-                    clientServerAddr.addr = dataSocket->address.addr;
-                    clientServerAddr.invalidate();
+                    clientServerAddr = IpAddrPort ( dataSocket->address.addr, msg->getAs<IpAddrPort>().port );
                     return;
                 }
 

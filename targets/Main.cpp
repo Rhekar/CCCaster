@@ -528,7 +528,10 @@ int main ( int argc, char *argv[] )
     }
     else if ( parser.nonOptionsCount() == 2 )
     {
-        const string str = string ( parser.nonOption ( 0 ) ) + ":" + parser.nonOption ( 1 );
+        string host = parser.nonOption ( 0 );
+        if ( host.find ( ':' ) != string::npos && host.front() != '[' )
+            host = '[' + host + ']';
+        const string str = host + ":" + parser.nonOption ( 1 );
         const IpAddrPort address = tryParseIpAddrPort ( str );
 
         if ( ui.initialConfig.mode.value == ClientMode::Unknown )

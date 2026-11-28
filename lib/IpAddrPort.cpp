@@ -6,7 +6,7 @@
 #include <windows.h>
 #include <ws2tcpip.h>
 
-#include <cctype>
+
 
 using namespace std;
 
@@ -17,6 +17,8 @@ shared_ptr<addrinfo> getAddrInfo ( const string& addr, uint16_t port, bool isV4,
     ZeroMemory ( &addrConf, sizeof ( addrConf ) );
 
     addrConf.ai_family = ( isV4 ? AF_INET : AF_INET6 );
+
+    addrConf.ai_socktype = SOCK_STREAM; // Request one result per address.
 
     if ( passive )
         addrConf.ai_flags = AI_PASSIVE;
@@ -31,14 +33,21 @@ shared_ptr<addrinfo> getAddrInfo ( const string& addr, uint16_t port, bool isV4,
 
 string getAddrFromSockAddr ( const sockaddr *sa )
 {
-    char addr[INET6_ADDRSTRLEN];
-
+    char addr[INET6_ADDRSTRLEN] = {};
     if ( sa->sa_family == AF_INET )
-        inet_ntop ( sa->sa_family, & ( ( ( sockaddr_in * ) sa )->sin_addr ), addr, sizeof ( addr ) );
-    else
-        inet_ntop ( sa->sa_family, & ( ( ( sockaddr_in6 * ) sa )->sin6_addr ), addr, sizeof ( addr ) );
+        return inet_ntop ( AF_INET, &reinterpret_cast<const sockaddr_in *> ( sa )->sin_addr, addr, sizeof ( addr ) )
+               ? addr : "";
 
-    return addr;
+    const auto& in6 = *reinterpret_cast<const sockaddr_in6 *> ( sa );
+    if ( IN6_IS_ADDR_V4MAPPED ( &in6.sin6_addr ) )
+    {
+        // Keep IPv4 peers in the existing dotted-decimal format on dual-stack listeners.
+        return inet_ntop ( AF_INET, in6.sin6_addr.s6_addr + 12, addr, sizeof ( addr ) ) ? addr : "";
+    }
+
+    if ( !inet_ntop ( AF_INET6, &in6.sin6_addr, addr, sizeof ( addr ) ) )
+        return "";
+    return in6.sin6_scope_id ? string ( addr ) + '%' + to_string ( in6.sin6_scope_id ) : addr;
 }
 
 uint16_t getPortFromSockAddr ( const sockaddr *sa )
@@ -49,68 +58,41 @@ uint16_t getPortFromSockAddr ( const sockaddr *sa )
         return ntohs ( ( ( sockaddr_in6 * ) sa )->sin6_port );
 }
 
-/*
-const char *inet_ntop ( int af, const void *src, char *dst, size_t size )
-{
-    if ( af == AF_INET )
-    {
-        sockaddr_in in;
-        memset ( &in, 0, sizeof ( in ) );
-        in.sin_family = AF_INET;
-        memcpy ( &in.sin_addr, src, sizeof ( in_addr ) );
-        getnameinfo ( ( sockaddr * ) &in, sizeof ( sockaddr_in ), dst, size, 0, 0, NI_NUMERICHOST );
-        return dst;
-    }
-    else if ( af == AF_INET6 )
-    {
-        sockaddr_in6 in;
-        memset ( &in, 0, sizeof ( in ) );
-        in.sin6_family = AF_INET6;
-        memcpy ( &in.sin6_addr, src, sizeof ( in_addr6 ) );
-        getnameinfo ( ( sockaddr * ) &in, sizeof ( sockaddr_in6 ), dst, size, 0, 0, NI_NUMERICHOST );
-        return dst;
-    }
-
-    return 0;
-}
-*/
-
-IpAddrPort::IpAddrPort ( const string& addrPort ) : addr ( addrPort ), port ( 0 ), isV4 ( true )
+IpAddrPort::IpAddrPort ( const string& addrPort )
 {
     if ( addrPort.empty() )
         return;
 
-    int i;
-
-    for ( i = addr.size() - 1; i >= 0; --i )
-        if ( addr[i] == ':' )
-            break;
-
-    if ( i == ( int ) addr.size() - 1 )
-        THROW_EXCEPTION ( "addrPort=%s", ERROR_INVALID_ADDR_PORT, addrPort );
-
-    stringstream ss ( addr.substr ( i + 1 ) );
-
-    if ( ! ( ss >> port ) )
-        THROW_EXCEPTION ( "addrPort=%s", ERROR_INVALID_ADDR_PORT, addrPort );
-
-    for ( ; i >= 0; --i )
-        if ( isalnum ( addr[i] ) )
-            break;
-
-    if ( i < 0 )
+    size_t separator = addrPort.find ( ':' );
+    if ( addrPort.front() == '[' )
     {
-        addr.clear();
-        return;
+        const size_t close = addrPort.find ( ']' );
+        if ( close == string::npos || close + 1 >= addrPort.size() || addrPort[close + 1] != ':' )
+            THROW_EXCEPTION ( "addrPort=%s", ERROR_INVALID_ADDR_PORT, addrPort );
+        addr = addrPort.substr ( 1, close - 1 );
+        if ( addr.find ( ':' ) == string::npos )
+            THROW_EXCEPTION ( "addrPort=%s", ERROR_INVALID_ADDR_PORT, addrPort );
+        separator = close + 1;
+    }
+    else if ( separator != string::npos )
+    {
+        if ( addrPort.find ( ':', separator + 1 ) != string::npos )
+            THROW_EXCEPTION ( "addrPort=%s", ERROR_INVALID_ADDR_PORT, addrPort );
+        addr = addrPort.substr ( 0, separator );
     }
 
-    addr = addr.substr ( 0, i + 1 );
+    const string service = separator == string::npos ? addrPort : addrPort.substr ( separator + 1 );
+    if ( service.empty() || service.find_first_not_of ( "0123456789" ) != string::npos
+         || !( stringstream ( service ) >> port ) )
+        THROW_EXCEPTION ( "addrPort=%s", ERROR_INVALID_ADDR_PORT, addrPort );
+
+    isV4 = addr.find ( ':' ) == string::npos;
 }
 
 IpAddrPort::IpAddrPort ( const sockaddr *sa )
     : addr ( getAddrFromSockAddr ( sa ) )
     , port ( getPortFromSockAddr ( sa ) )
-    , isV4 ( sa->sa_family == AF_INET ) {}
+    , isV4 ( addr.find ( ':' ) == string::npos ) {}
 
 /*void IpAddrPort::invalidate() const
 {
@@ -120,8 +102,22 @@ IpAddrPort::IpAddrPort ( const sockaddr *sa )
 
 const shared_ptr<addrinfo>& IpAddrPort::getAddrInfo() const
 {
-    if ( _addrInfo.get() )
-        return _addrInfo;
-    else
-        return ( _addrInfo = ::getAddrInfo ( addr, port, isV4 ) );
+    if ( !_addrInfo )
+    {
+        if ( isV4 && !addr.empty() )
+        {
+            try
+            {
+                _addrInfo = ::getAddrInfo ( addr, port, true );
+            }
+            catch ( const WinException& )
+            {
+                // Preserve IPv4 preference for existing hostnames and allow AAAA-only hosts.
+                _addrInfo = ::getAddrInfo ( addr, port, false );
+            }
+        }
+        else
+            _addrInfo = ::getAddrInfo ( addr, port, isV4 );
+    }
+    return _addrInfo;
 }
