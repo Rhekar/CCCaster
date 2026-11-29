@@ -48,6 +48,14 @@ section('host / keep-alive / expiry / end');
     ok(Object.keys(res.body).sort().join() === 'addr,proto', 'resolve body has proto+addr only (no secret)');
     ok(r.handle({ action: 'resolve', code: ' ' + h.body.code.toLowerCase() + ' ' }, B).status === 200, 'resolve is case-insensitive');
     ok(r.handle({ action: 'host', port: '46318', code: h.body.code.toLowerCase(), secret: h.body.secret }, A).status === 200, 'keep-alive is case-insensitive');
+    const dual = r.handle({ action: 'host', port: '7000' }, '192.0.2.44').body;
+    const address6 = { action: 'address6', code: dual.code, secret: dual.secret };
+    ok(r.handle({ ...address6, secret: 'wrong' }, '2001:db8::44').status === 403, 'alternate address requires the code secret');
+    ok(r.handle(address6, '192.0.2.44').status === 400, 'alternate address requires an IPv6 source');
+    ok(r.handle(address6, '2001:db8::44').status === 200, 'register IPv6 address for an IPv4 code');
+    const dualReply = r.handle({ action: 'resolve', code: dual.code }, '192.0.2.45').body;
+    ok(dualReply.addr === '192.0.2.44:7000' && dualReply.addr6 === '[2001:db8::44]:7000',
+       'dual-stack reply preserves the legacy IPv4 endpoint');
     const ip6 = r.handle({ action: 'host', port: '7000' }, '2001:db8::5');
     ok(r.handle({ action: 'resolve', code: ip6.body.code }, B).body.addr === '[2001:db8::5]:7000', 'IPv6 address bracketed');
     t += 50_000;

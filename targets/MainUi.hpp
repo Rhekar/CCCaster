@@ -78,8 +78,9 @@ public:
     void hostReady();
     void sendConnected();
 
-    // "Copy when hosting" (settings): the host shows and copies its code (0, the default) or its IP address (1)
-    bool hostShowsAddress() const { return _config.getInteger ( "hostClipboard" ) == 1; }
+    // Retain the stored values used by earlier versions of config.ini.
+    enum class HostClipboard { HostCode = 0, IPv4 = 1, IPv6 = 2 };
+    HostClipboard hostClipboard() const;
 
 private:
 

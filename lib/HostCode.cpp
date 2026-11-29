@@ -1,12 +1,11 @@
 #include "HostCode.hpp"
 #include "Logger.hpp"
-#include "EventManager.hpp"
-#include "SocketManager.hpp"
 #include "TimerManager.hpp"
-#include "Exceptions.hpp"
 
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>
+#include "Exceptions.hpp"
 
 #include <fstream>
 #include <cstring>
@@ -23,6 +22,7 @@ namespace HostCode
 static const string Prefix = "cccaster:";
 
 static string joinedCodeStr, siteTokenStr;
+static IpAddrPort fallbackAddress;
 
 void setSiteToken ( const string& token ) { siteTokenStr = token; }
 const string& siteToken() { return siteTokenStr; }
@@ -199,6 +199,7 @@ bool parseReply ( const string& json, Reply& reply )
         else if ( key == "secret" ) reply.secret = str;
         else if ( key == "proto" ) reply.proto = str;
         else if ( key == "addr" ) reply.addr = str;
+        else if ( key == "addr6" ) reply.addr6 = str;
         else if ( key == "error" ) reply.error = str;
         else if ( key == "ttl" ) reply.ttl = atoi ( str.c_str() );
         else if ( key == "retryAfterMs" ) reply.retryAfterMs = ( uint32_t ) strtoul ( str.c_str(), 0, 10 );
@@ -207,33 +208,36 @@ bool parseReply ( const string& json, Reply& reply )
     return false;
 }
 
-string registryUrlFrom ( const string& fileContents )
+string registryUrlFrom ( const string& fileContents, bool ipv6 )
 {
     stringstream ss ( fileContents );
     string line;
+    bool skipPrimary = ipv6;
     while ( getline ( ss, line ) )
     {
         line = trimmed ( line );
         if ( line.empty() || line[0] == '#' )
             continue;
-        // (plain http:// only: CCCaster's HTTP client has no TLS, so an https:// URL is asked over http://)
-        if ( line.compare ( 0, 8, "https://" ) == 0 )
-            line = "http://" + line.substr ( 8 );
-        else if ( line.compare ( 0, 7, "http://" ) != 0 )
-            line = "http://" + line;
-        return line;
+        if ( skipPrimary )
+        {
+            skipPrimary = false;
+            continue;
+        }
+        if ( line.find ( "://" ) == string::npos )
+            return "https://" + line;
+        return line.compare ( 0, 8, "https://" ) == 0 ? line : "";
     }
-    return HOST_CODE_DEFAULT_URL;
+    return ipv6 ? "" : HOST_CODE_DEFAULT_URL;
 }
 
-string registryUrl()
+string registryUrl ( bool ipv6 )
 {
     ifstream in ( CODE_LIST );
-    if ( ! in.good() )
-        return HOST_CODE_DEFAULT_URL;
+    if ( !in.good() )
+        return ipv6 ? "" : HOST_CODE_DEFAULT_URL;
     stringstream ss;
     ss << in.rdbuf();
-    return registryUrlFrom ( ss.str() );
+    return registryUrlFrom ( ss.str(), ipv6 );
 }
 
 string urlEncode ( const string& str )
@@ -257,40 +261,57 @@ static string withQuery ( const string& url, const string& query )
 
 const string& joinedCode() { return joinedCodeStr; }
 
-void clearJoinedCode() { joinedCodeStr.clear(); }
-
-
-// Blocking resolve: one HttpGet on a private event loop (the same pattern MainUi uses for the update check)
-namespace
+void clearJoinedCode()
 {
-struct Resolver : public HttpGet::Owner, public Timer::Owner
-{
-    bool done = false, ok = false;
-    int status = -1;
-    string data;
-    TimerPtr guard;
-
-    void finish() { if ( ! done ) { done = true; guard.reset(); EventManager::get().stop(); } }
-
-    void httpResponse ( HttpGet *, int code, const string& d, uint32_t remainingBytes ) override
-    {
-        if ( remainingBytes )
-            return;
-        status = code;
-        data = d;
-        ok = true;
-        finish();
-    }
-    void httpFailed ( HttpGet * ) override { finish(); }
-    void httpProgress ( HttpGet *, uint32_t, uint32_t ) override {}
-    void timerExpired ( Timer * ) override { finish(); }
-};
+    joinedCodeStr.clear();
+    fallbackAddress.clear();
 }
+
+const IpAddrPort& ipv4Fallback() { return fallbackAddress; }
+
+static IpAddrPort parseEndpoint ( const string& text )
+{
+    try
+    {
+        IpAddrPort endpoint ( text );
+        if ( endpoint.addr.empty() || !endpoint.port )
+            return {};
+        if ( !endpoint.isV4 )
+        {
+            IN6_ADDR bytes = {};
+            char canonical[INET6_ADDRSTRLEN];
+            if ( InetPtonA ( AF_INET6, endpoint.addr.c_str(), &bytes ) != 1
+                 || IN6_IS_ADDR_V4MAPPED ( &bytes )
+                 || !InetNtopA ( AF_INET6, &bytes, canonical, sizeof ( canonical ) ) )
+                return {};
+            return IpAddrPort ( canonical, endpoint.port );
+        }
+        return endpoint;
+    }
+    catch ( const Exception& )
+    {
+        return {};
+    }
+}
+
+IpAddrPort preferredEndpoint ( const Reply& reply, IpAddrPort& fallback )
+{
+    fallback.clear();
+    const IpAddrPort primary = parseEndpoint ( reply.addr );
+    const IpAddrPort ipv6 = parseEndpoint ( reply.addr6 );
+    if ( ipv6.empty() || ipv6.isV4 )
+        return primary;
+
+    if ( primary.isV4 && !primary.empty() )
+        fallback = primary;
+    return ipv6;
+}
+
 
 bool resolve ( const string& codeText, IpAddrPort& address, string& error )
 {
     const string code = normalize ( codeText );
-    joinedCodeStr.clear();
+    clearJoinedCode();
 
     if ( code.empty() )
     {
@@ -300,43 +321,26 @@ bool resolve ( const string& codeText, IpAddrPort& address, string& error )
 
     LOG ( "Looking up code %s", code );
 
-    Resolver r;
+    const string url = registryUrl();
+    if ( url.empty() )
     {
-        TimerManager::get().initialize();
-        SocketManager::get().initialize();
-
-        shared_ptr<HttpGet> get;
-        try
-        {
-            get.reset ( new HttpGet ( &r, withQuery ( registryUrl(), "action=resolve&code=" + urlEncode ( code ) ),
-                                      HOST_CODE_HTTP_TIMEOUT ) );
-            get->quiet = true; // the reply holds the host's address
-            r.guard.reset ( new Timer ( &r ) );
-            r.guard->start ( HOST_CODE_HTTP_TIMEOUT * 2 );
-            get->start();
-            if ( ! r.done )
-                EventManager::get().start();
-        }
-        catch ( const Exception& exc )
-        {
-            LOG ( "Host code resolve failed: %s", exc.user );
-        }
-        get.reset();
-        r.guard.reset();
+        error = "Host-code registry URLs must use HTTPS";
+        return false;
     }
 
+    const auto response = HttpsRequest::get ( withQuery ( url, "action=resolve&code=" + urlEncode ( code ) ),
+                                               HOST_CODE_HTTP_TIMEOUT );
     Reply reply;
-    const bool parsed = r.ok && parseReply ( r.data, reply );
-    r.data.clear();   // (it held the address)
+    const bool parsed = response.status && parseReply ( response.body, reply );
 
     if ( ! parsed )
     {
         error = "Can't reach the code server (codes are down; <ip>:<port> still works)";
-        LOG ( "Code %s: registry unreachable (status=%d)", code, r.status );
+        LOG ( "Code %s: registry unreachable (status=%d)", code, response.status );
         return false;
     }
 
-    if ( r.status == 429 || reply.error == "throttled" )
+    if ( response.status == 429 || reply.error == "throttled" )
     {
         const unsigned secs = ( reply.retryAfterMs + 999 ) / 1000;
         error = format ( "Too many code lookups, try again in %u second%s", secs, ( secs == 1 ? "" : "s" ) );
@@ -344,23 +348,14 @@ bool resolve ( const string& codeText, IpAddrPort& address, string& error )
         return false;
     }
 
-    if ( r.status != 200 || reply.proto != "cc" || reply.addr.empty() )
+    if ( response.status != 200 || reply.proto != "cc" )
     {
         error = format ( "No one is hosting with code %s", code );
-        LOG ( "Code %s: not found (status=%d)", code, r.status );
+        LOG ( "Code %s: not found (status=%d)", code, response.status );
         return false;
     }
 
-    IpAddrPort resolved;
-    try
-    {
-        resolved = reply.addr;
-    }
-    catch ( ... )
-    {
-        resolved.clear();
-    }
-    reply.addr.clear();
+    const IpAddrPort resolved = preferredEndpoint ( reply, fallbackAddress );
 
     if ( resolved.addr.empty() || resolved.port == 0 )
     {
@@ -370,76 +365,15 @@ bool resolve ( const string& codeText, IpAddrPort& address, string& error )
     }
 
     // From here on the address never reaches the log or the UI
-    Logger::get().redact ( resolved.addr, "<" + code + ">" );
+    const string label = "<" + code + ">";
+    Logger::get().redact ( resolved.addr, label );
+    if ( !fallbackAddress.empty() )
+        Logger::get().redact ( fallbackAddress.addr, label );
     address = resolved;
     joinedCodeStr = code;
 
     LOG ( "Code %s -> %s", code, maskAddress ( address.str(), code ) );
     return true;
-}
-
-// Best-effort blocking GET for the 'end' call: the host is stopping, its event loop may already be gone
-static void blockingGet ( const string& url, uint32_t timeoutMs )
-{
-    if ( url.compare ( 0, 7, "http://" ) != 0 )
-        return;
-
-    string rest = url.substr ( 7 );
-    const size_t slash = rest.find ( '/' );
-    const string hostPort = rest.substr ( 0, slash );
-    const string path = ( slash == string::npos ? "/" : rest.substr ( slash ) );
-
-    string host = hostPort, port = "80";
-    const size_t colon = hostPort.find_last_of ( ':' );
-    if ( colon != string::npos && hostPort.find ( ']' ) == string::npos )
-    {
-        host = hostPort.substr ( 0, colon );
-        port = hostPort.substr ( colon + 1 );
-    }
-
-    addrinfo hints = {}, *res = 0;
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_STREAM;
-    if ( getaddrinfo ( host.c_str(), port.c_str(), &hints, &res ) != 0 || ! res )
-        return;
-
-    SOCKET s = socket ( res->ai_family, res->ai_socktype, res->ai_protocol );
-    if ( s == INVALID_SOCKET )
-    {
-        freeaddrinfo ( res );
-        return;
-    }
-
-    u_long nonBlocking = 1;
-    ioctlsocket ( s, FIONBIO, &nonBlocking );
-    connect ( s, res->ai_addr, ( int ) res->ai_addrlen );
-    freeaddrinfo ( res );
-
-    fd_set wfds;
-    FD_ZERO ( &wfds );
-    FD_SET ( s, &wfds );
-    timeval tv = { ( long ) ( timeoutMs / 1000 ), ( long ) ( ( timeoutMs % 1000 ) * 1000 ) };
-
-    if ( select ( 0, 0, &wfds, 0, &tv ) == 1 )
-    {
-        nonBlocking = 0;
-        ioctlsocket ( s, FIONBIO, &nonBlocking );
-        const string req = "GET " + path + " HTTP/1.1\r\nHost: " + hostPort + "\r\nConnection: close\r\n\r\n";
-        send ( s, req.c_str(), ( int ) req.size(), 0 );
-
-        // wait briefly for the reply so the request is processed before the socket closes
-        fd_set rfds;
-        FD_ZERO ( &rfds );
-        FD_SET ( s, &rfds );
-        timeval tv2 = { ( long ) ( timeoutMs / 1000 ), ( long ) ( ( timeoutMs % 1000 ) * 1000 ) };
-        if ( select ( 0, &rfds, 0, 0, &tv2 ) == 1 )
-        {
-            char buf[256];
-            recv ( s, buf, sizeof ( buf ), 0 );
-        }
-    }
-
-    closesocket ( s );
 }
 
 } // namespace HostCode
@@ -448,6 +382,7 @@ static void blockingGet ( const string& url, uint32_t timeoutMs )
 void HostCodeKeeper::start ( uint16_t port )
 {
     _url = HostCode::registryUrl();
+    _ipv6Url = HostCode::registryUrl ( true );
     _port = port;
     _code.clear();
     _secret.clear();
@@ -471,18 +406,18 @@ void HostCodeKeeper::create()
 
 void HostCodeKeeper::request ( const string& query )
 {
-    _httpGet.reset();
-    try
+    if ( _url.empty() )
     {
-        _httpGet.reset ( new HttpGet ( this, HostCode::withQuery ( _url, query ), HOST_CODE_HTTP_TIMEOUT ) );
-        _httpGet->quiet = true; // the request and the reply hold the keep-alive secret
-        _httpGet->start();
+        failed ( "registry URL must use HTTPS" );
+        return;
     }
-    catch ( const Exception& exc )
+
+    if ( !_request.start ( HostCode::withQuery ( _url, query ), HOST_CODE_HTTP_TIMEOUT ) )
     {
-        _httpGet.reset();
-        failed ( "request failed" );
+        failed ( "could not start registry request" );
+        return;
     }
+    retryLater ( 50 );
 }
 
 void HostCodeKeeper::retryLater ( uint32_t ms )
@@ -536,16 +471,17 @@ void HostCodeKeeper::failed ( const char *why )
     retryLater ( backoff );
 }
 
-void HostCodeKeeper::httpResponse ( HttpGet *httpGet, int status, const string& data, uint32_t remainingBytes )
+void HostCodeKeeper::received ( const HttpsRequest::Response& response )
 {
-    if ( remainingBytes || _stopped )
+    const int status = response.status;
+    if ( !status )
+    {
+        failed ( "HTTPS request failed" );
         return;
+    }
 
-    // Parse before dropping the HttpGet: data belongs to it
     HostCode::Reply reply;
-    const bool parsed = HostCode::parseReply ( data, reply );
-
-    _httpGet.reset();
+    const bool parsed = HostCode::parseReply ( response.body, reply );
 
     if ( status == 200 && parsed && HostCode::isCode ( reply.code ) )
     {
@@ -561,6 +497,11 @@ void HostCodeKeeper::httpResponse ( HttpGet *httpGet, int status, const string& 
         _down = false;
         _failures = 0;
         _lastOk = TimerManager::get().getNow ( true );
+
+        if ( !_ipv6Url.empty() && !_secret.empty() && ( !_ipv6Registration.pending() || _ipv6Registration.ready() ) )
+            _ipv6Registration.start ( HostCode::withQuery ( _ipv6Url,
+                "action=address6&code=" + HostCode::urlEncode ( _code ) + "&secret=" + HostCode::urlEncode ( _secret ) ),
+                HOST_CODE_HTTP_TIMEOUT );
 
         retryLater ( min<uint32_t> ( HOST_CODE_KEEPALIVE_MS, _ttlMs / 3 ) );
 
@@ -589,16 +530,19 @@ void HostCodeKeeper::httpResponse ( HttpGet *httpGet, int status, const string& 
     failed ( parsed ? "refused" : "bad reply" );
 }
 
-void HostCodeKeeper::httpFailed ( HttpGet *httpGet )
-{
-    _httpGet.reset();
-    failed ( "unreachable" );
-}
-
 void HostCodeKeeper::timerExpired ( Timer *timer )
 {
     if ( _stopped )
         return;
+
+    if ( _request.pending() )
+    {
+        if ( _request.ready() )
+            received ( _request.take() );
+        else
+            retryLater ( 50 );
+        return;
+    }
 
     if ( _code.empty() )
     {
@@ -617,12 +561,13 @@ void HostCodeKeeper::stop()
     _stopped = true;
 
     _timer.reset();
-    _httpGet.reset();
+    _request.reset();
+    _ipv6Registration.reset();
 
     if ( ! _code.empty() && ! _secret.empty() )
     {
         LOG ( "Ending code %s", _code );
-        HostCode::blockingGet ( HostCode::withQuery ( _url, "action=end&code=" + HostCode::urlEncode ( _code )
+        HttpsRequest::get ( HostCode::withQuery ( _url, "action=end&code=" + HostCode::urlEncode ( _code )
                                 + "&secret=" + HostCode::urlEncode ( _secret ) ), 500 );
     }
 

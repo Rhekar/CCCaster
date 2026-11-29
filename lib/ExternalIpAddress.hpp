@@ -1,48 +1,38 @@
 #pragma once
 
-#include "HttpGet.hpp"
+#include "HttpsRequest.hpp"
+#include "Timer.hpp"
 
 #include <string>
 #include <vector>
-#include <memory>
 
 
-class ExternalIpAddress : private HttpGet::Owner
+class ExternalIpAddress : private Timer::Owner
 {
 public:
 
     struct Owner
     {
-        virtual void externalIpAddrFound ( ExternalIpAddress *extIpAddr, const std::string& address ) = 0;
-
-        // Note: the address will be set to the string Unknown
-        virtual void externalIpAddrUnknown ( ExternalIpAddress *extIpAddr ) = 0;
+        virtual void externalIpAddressesUpdated() = 0;
     };
 
     Owner *owner = 0;
+    std::string ipv4, ipv6;
 
-    std::string address;
-
-    ExternalIpAddress ( Owner *owner );
+    ExternalIpAddress ( Owner *owner ) : owner ( owner ) {}
 
     void start();
-
     void stop();
 
-    static const std::string Unknown;
+    bool checkingIPv4() const { return _ipv4Request.pending(); }
+    bool checkingIPv6() const { return _ipv6Request.pending(); }
 
 private:
 
-    std::shared_ptr<HttpGet> _httpGet;
+    HttpsRequest _ipv4Request, _ipv6Request;
+    TimerPtr _timer;
 
-    size_t _nextQueryIndex = 0;
-
-    void httpResponse ( HttpGet *httpGet, int code, const std::string& data, uint32_t remainingBytes ) override;
-
-    void httpFailed ( HttpGet *httpGet ) override;
-
-    void httpProgress ( HttpGet *httpGet, uint32_t receivedBytes, uint32_t totalBytes ) override {}
+    void timerExpired ( Timer *timer ) override;
 };
 
 std::vector<std::string> getInternalIpAddresses();
-

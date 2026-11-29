@@ -36,43 +36,49 @@ static Mutex uiMutex;
 static CondVar uiCondVar;
 
 
-// static string getClipboard()
-// {
-//     const char *buffer = "";
-
-//     if ( OpenClipboard ( 0 ) )
-//     {
-//         HANDLE hData = GetClipboardData ( CF_TEXT );
-//         buffer = ( const char * ) GlobalLock ( hData );
-//         if ( buffer == 0 )
-//             buffer = "";
-//         GlobalUnlock ( hData );
-//         CloseClipboard();
-//     }
-//     else
-//     {
-//         LOG ( "OpenClipboard failed: %s", WinException::getLastError() );
-//     }
-
-//     return string ( buffer );
-// }
-
-static void setClipboard ( const string& str )
+static bool setClipboard ( const string& text )
 {
-    if ( OpenClipboard ( 0 ) )
+    const HWND window = CreateWindowExA ( 0, "STATIC", "", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, 0, 0 );
+    if ( !window )
+        return false;
+
+    bool copied = false;
+    if ( OpenClipboard ( window ) )
     {
-        HGLOBAL clipbuffer = GlobalAlloc ( GMEM_DDESHARE, str.size() + 1 );
-        char *buffer = ( char * ) GlobalLock ( clipbuffer );
-        strcpy ( buffer, LPCSTR ( str.c_str() ) );
-        GlobalUnlock ( clipbuffer );
-        EmptyClipboard();
-        SetClipboardData ( CF_TEXT, clipbuffer );
+        HGLOBAL data = GlobalAlloc ( GMEM_MOVEABLE, text.size() + 1 );
+        if ( data )
+        {
+            void *buffer = GlobalLock ( data );
+            if ( buffer )
+            {
+                memcpy ( buffer, text.c_str(), text.size() + 1 );
+                GlobalUnlock ( data );
+                copied = EmptyClipboard() && SetClipboardData ( CF_TEXT, data );
+            }
+            if ( !copied )
+                GlobalFree ( data );
+        }
         CloseClipboard();
     }
-    else
+    DestroyWindow ( window );
+    return copied;
+}
+
+static bool hostingEscapePressed()
+{
+    HANDLE console = GetStdHandle ( STD_INPUT_HANDLE );
+    INPUT_RECORD event;
+    DWORD count = 0;
+    // The host status screen owns console input until the confirmation menu opens.
+    for ( int i = 0; i < 32 && PeekConsoleInputW ( console, &event, 1, &count ) && count; ++i )
     {
-        LOG ( "OpenClipboard failed: %s", WinException::getLastError() );
+        if ( !ReadConsoleInputW ( console, &event, 1, &count ) || !count )
+            break;
+        if ( event.EventType == KEY_EVENT && event.Event.KeyEvent.bKeyDown
+             && event.Event.KeyEvent.wVirtualKeyCode == VK_ESCAPE )
+            return true;
     }
+    return false;
 }
 
 struct MainApp
@@ -84,7 +90,7 @@ struct MainApp
         , public Thread
         , public SpectatorManager
 {
-    IpAddrPort originalAddress;
+    IpAddrPort originalAddress, hostCodeFallback;
 
     ExternalIpAddress externalIpAddress;
 
@@ -92,7 +98,7 @@ struct MainApp
     HostCodeKeeper hostCode;
 
     // The code last put on the clipboard (copied once per new code)
-    mutable string copiedCode;
+    mutable string copiedHostingValue;
 
     InitialConfig initialConfig;
 
@@ -122,7 +128,7 @@ struct MainApp
 
     bool isDummyReady = false;
 
-    TimerPtr startTimer;
+    TimerPtr startTimer, hostingInputTimer;
 
     IndexedFrame dummyFrame = {{ 0, 0 }};
 
@@ -203,14 +209,56 @@ struct MainApp
         stop();
     }
 
+    void selectHostCodeFallback()
+    {
+        address = hostCodeFallback;
+        hostCodeFallback.clear();
+        options.set ( Options::LogRedact, 1, address.addr + "|<" + HostCode::joinedCode() + ">" );
+    }
+
+    void connectToHost()
+    {
+        if ( options[Options::Tunnel] && !hostCodeFallback.empty() )
+            selectHostCodeFallback();
+
+        displayTrying ( options[Options::Tunnel] );
+        try
+        {
+            ctrlSocket = SmartSocket::connectTCP ( this, address, options[Options::Tunnel] );
+        }
+        catch ( const Exception& )
+        {
+            if ( hostCodeFallback.empty() )
+                throw;
+            selectHostCodeFallback();
+            ctrlSocket = SmartSocket::connectTCP ( this, address, false );
+        }
+    }
+
+    bool tryHostCodeFallback()
+    {
+        if ( hostCodeFallback.empty() )
+            return false;
+        selectHostCodeFallback();
+        try
+        {
+            ctrlSocket = SmartSocket::connectTCP ( this, address, false );
+            if ( stopTimer )
+                stopTimer->start ( DEFAULT_PENDING_TIMEOUT );
+            return true;
+        }
+        catch ( const Exception& exc )
+        {
+            lastError = exc.user;
+            return false;
+        }
+    }
+
     void startNetplay()
     {
         AutoManager _ ( this, MainUi::getConsoleWindow(), { VK_ESCAPE } );
 
         _.doDeinit = !EventManager::get().isRunning();
-
-        if ( !clientMode.isHost() )
-            displayTrying ( options[Options::Tunnel] );
 
         if ( clientMode.isHost() )
         {
@@ -220,19 +268,20 @@ struct MainApp
 
             LOG ( "serverCtrlSocket=%08x", serverCtrlSocket.get() );
 
-            // A code for this port; the IP address is only looked up when the settings say to show it
             if ( !ui.isServer() )
             {
+                externalIpAddress.start();
                 hostCode.start ( address.port );
-                if ( ui.hostShowsAddress() )
-                    externalIpAddress.start();
             }
+
+            hostingInputTimer.reset ( new Timer ( this ) );
+            hostingInputTimer->start ( 50 );
 
             updateStatusMessage();
         }
         else
         {
-            ctrlSocket = SmartSocket::connectTCP ( this, address, options[Options::Tunnel] );
+            connectToHost();
             LOG ( "ctrlSocket=%08x", ctrlSocket.get() );
 
             stopTimer.reset ( new Timer ( this ) );
@@ -253,9 +302,7 @@ struct MainApp
     {
         AutoManager _ ( this, MainUi::getConsoleWindow(), { VK_ESCAPE } );
 
-        displayTrying ( false );
-
-        ctrlSocket = SmartSocket::connectTCP ( this, address, options[Options::Tunnel] );
+        connectToHost();
         LOG ( "ctrlSocket=%08x", ctrlSocket.get() );
 
         startedEventManager = true;
@@ -266,9 +313,7 @@ struct MainApp
     {
         AutoManager _;
 
-        // A broadcast gets a code once the game reports its port (ipcRead NetplayConfig); the IP address is only
-        // looked up at the server or when the settings say to show it
-        if ( clientMode.isBroadcast() && ( ui.isServer() || ui.hostShowsAddress() ) )
+        if ( clientMode.isBroadcast() && !ui.isServer() )
             externalIpAddress.start();
 
         // Open the game immediately
@@ -285,7 +330,8 @@ struct MainApp
 
         LOG( "stop@mainapp " );
 
-        // The code dies with the hosting session
+        hostingInputTimer.reset();
+        externalIpAddress.stop();
         hostCode.stop();
 
         LOG( kbCancel );
@@ -817,6 +863,7 @@ struct MainApp
 
     void startGame()
     {
+        hostingInputTimer.reset();
         KeyboardManager::get().unhook();
 
         // (from now on the code spectates this match)
@@ -992,6 +1039,9 @@ struct MainApp
     {
         LOG ( "socketDisconnected ( %08x )", socket );
 
+        if ( socket == ctrlSocket.get() && tryHostCodeFallback() )
+            return;
+
         if ( socket == ctrlSocket.get() || socket == dataSocket.get() )
         {
             if ( isDummyReady && stopTimer )
@@ -1043,6 +1093,9 @@ struct MainApp
 
         if ( ! msg.get() )
             return;
+
+        if ( socket == ctrlSocket.get() )
+            hostCodeFallback.clear();
 
         stopTimer.reset();
 
@@ -1220,7 +1273,14 @@ struct MainApp
     // Timer callback
     void timerExpired ( Timer *timer ) override
     {
-        if ( timer == stopTimer.get() )
+        if ( timer == hostingInputTimer.get() )
+        {
+            if ( !isWaitingForUser && hostingEscapePressed() )
+                keyboardEvent ( VK_ESCAPE, 0, false, true );
+            else
+                timer->start ( 50 );
+        }
+        else if ( timer == stopTimer.get() )
         {
             lastError = "Timed out!";
             stop();
@@ -1258,16 +1318,8 @@ struct MainApp
         }
     }
 
-    // ExternalIpAddress callbacks
-    void externalIpAddrFound ( ExternalIpAddress *extIpAddr, const string& address ) override
+    void externalIpAddressesUpdated() override
     {
-        LOG ( "External IP address: '%s'", address );
-        updateStatusMessage();
-    }
-
-    void externalIpAddrUnknown ( ExternalIpAddress *extIpAddr ) override
-    {
-        LOG ( "Unknown external IP address!" );
         updateStatusMessage();
     }
 
@@ -1286,7 +1338,7 @@ struct MainApp
     void keyboardEvent ( uint32_t vkCode, uint32_t scanCode, bool isExtended, bool isDown ) override
     {
         LOG( "KeyboardEvent in MainApp" );
-        if ( vkCode == VK_ESCAPE && !kbCancel ) {
+        if ( vkCode == VK_ESCAPE && isDown && !kbCancel ) {
             LOG("Escape");
             kbCancel = true;
             stop();
@@ -1306,6 +1358,8 @@ struct MainApp
 
         options = opt;
         originalAddress = address = addr;
+        if ( !HostCode::joinedCode().empty() && !address.isV4 )
+            hostCodeFallback = HostCode::ipv4Fallback();
 
         if ( ! ProcessManager::appDir.empty() )
             options.set ( Options::AppDir, 1, ProcessManager::appDir );
@@ -1444,40 +1498,38 @@ private:
         const char *hosting = ( clientMode.isBroadcast() ? "Broadcasting" : "Hosting" );
         const char *training = ( clientMode.isTraining() ? " (training mode)" : "" );
 
-        if ( ui.isServer() ) {
+        if ( ui.isServer() )
+        {
             ui.display ( format ( "%s at server%s\n", hosting, training ) );
-        } else if ( ! ui.hostShowsAddress() ) {
-            // Players type the code to join, or to spectate once a match is on. The IP address is never shown, and
-            // nothing is copied before the code arrives.
-            if ( ! hostCode.code().empty() ) {
-                if ( copiedCode != hostCode.code() ) {
-                    setClipboard ( hostCode.code() );
-                    copiedCode = hostCode.code();
-                }
-                ui.display ( format ( "%s at %s%s\n(Code copied to clipboard)", hosting, hostCode.code(), training ) );
-            } else if ( hostCode.isDown() ) {
-                ui.display ( format ( "%s on port %u%s\n(No code: registry down, retrying...)", hosting, port, training ) );
-            } else {
-                ui.display ( format ( "%s on port %u%s\n(Getting a code...)", hosting, port, training ) );
-            }
-        } else if ( externalIpAddress.address.empty() || externalIpAddress.address == ExternalIpAddress::Unknown ) {
-            ui.display ( format ( "%s on port %u%s\n",
-                                  ( clientMode.isBroadcast() ? "Broadcasting" : "Hosting" ),
-                                  port,
-                                  ( clientMode.isTraining() ? " (training mode)" : "" ) )
-                         + ( externalIpAddress.address.empty()
-                             ? "(Fetching external IP address...)"
-                             : "(Could not find external IP address!)" ) );
         }
         else
         {
-            setClipboard ( format ( "%s:%u", externalIpAddress.address, port ) );
-            ui.display ( format ( "%s at %s:%u%s\n(Address copied to clipboard)",
-                                  ( clientMode.isBroadcast() ? "Broadcasting" : "Hosting" ),
-                                  externalIpAddress.address,
-                                  port,
-                                  ( clientMode.isTraining() ? " (training mode)" : "" ) )
-                         + ( hostCode.code().empty() ? "" : "\nCode: " + hostCode.code() ) );
+            const string ipv4 = externalIpAddress.ipv4.empty() ? "" : IpAddrPort ( externalIpAddress.ipv4, port ).str();
+            const string ipv6 = externalIpAddress.ipv6.empty() ? "" : IpAddrPort ( externalIpAddress.ipv6, port ).str();
+            const string& code = hostCode.code();
+            const string* selected = &code;
+            const char* label = "Host code";
+
+            switch ( ui.hostClipboard() )
+            {
+                case MainUi::HostClipboard::IPv4: selected = &ipv4; label = "IPv4"; break;
+                case MainUi::HostClipboard::IPv6: selected = &ipv6; label = "IPv6"; break;
+                case MainUi::HostClipboard::HostCode: break;
+            }
+
+            if ( !selected->empty() && *selected != copiedHostingValue && setClipboard ( *selected ) )
+                copiedHostingValue = *selected;
+
+            string status = format ( "%s on port %u%s\nIPv4: %s\nIPv6: %s\nHost code: %s",
+                                     hosting, port, training,
+                                     ipv4.empty() ? ( externalIpAddress.checkingIPv4() ? "Checking..." : "Unavailable" ) : ipv4,
+                                     ipv6.empty() ? ( externalIpAddress.checkingIPv6() ? "Checking..." : "Unavailable" ) : ipv6,
+                                     code.empty() ? ( hostCode.isDown() ? "Unavailable, retrying..." : "Getting code..." ) : code );
+            if ( !selected->empty() && *selected == copiedHostingValue )
+                status += format ( "\n%s copied to clipboard", label );
+            if ( clientMode.isHost() )
+                status += "\nPress Esc to cancel";
+            ui.display ( status );
         }
         ui.hostReady();
     }

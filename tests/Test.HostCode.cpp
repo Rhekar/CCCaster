@@ -134,13 +134,28 @@ TEST ( HostCode, Reply )
 }
 
 // Registry URL: the constant, or code_list.txt's first real line
+TEST ( HostCode, PrefersIPv6AndKeepsIPv4Fallback )
+{
+    HostCode::Reply reply;
+    ASSERT_TRUE ( HostCode::parseReply (
+        R"({"proto":"cc","addr":"203.0.113.7:46318","addr6":"[2001:0db8::5]:46318"})", reply ) );
+
+    IpAddrPort fallback;
+    const IpAddrPort preferred = HostCode::preferredEndpoint ( reply, fallback );
+
+    EXPECT_EQ ( make_pair ( string ( "[2001:db8::5]:46318" ), string ( "203.0.113.7:46318" ) ),
+                make_pair ( preferred.str(), fallback.str() ) );
+}
+
 TEST ( HostCode, RegistryUrl )
 {
     EXPECT_EQ ( HOST_CODE_DEFAULT_URL, HostCode::registryUrlFrom ( "" ) );
     EXPECT_EQ ( HOST_CODE_DEFAULT_URL, HostCode::registryUrlFrom ( "# comment\n\n" ) );
-    EXPECT_EQ ( "http://127.0.0.1:7720/hc", HostCode::registryUrlFrom ( "# local\r\n127.0.0.1:7720/hc\r\n" ) );
-    EXPECT_EQ ( "http://example.org/hc", HostCode::registryUrlFrom ( "http://example.org/hc\nhttp://second/hc\n" ) );
-    EXPECT_EQ ( "http://example.org/hc", HostCode::registryUrlFrom ( "https://example.org/hc\n" ) );
+    EXPECT_EQ ( "https://127.0.0.1:7720/hc", HostCode::registryUrlFrom ( "# local\r\n127.0.0.1:7720/hc\r\n" ) );
+    EXPECT_EQ ( "", HostCode::registryUrlFrom ( "http://example.org/hc\nhttp://second/hc\n" ) );
+    EXPECT_EQ ( "https://example.org/hc", HostCode::registryUrlFrom ( "https://example.org/hc\n" ) );
+    EXPECT_EQ ( "https://v6.example.org/hc", HostCode::registryUrlFrom ( "https://example.org/hc\n# IPv6\nv6.example.org/hc\n", true ) );
+    EXPECT_EQ ( "", HostCode::registryUrlFrom ( "https://example.org/hc", true ) );
     EXPECT_EQ ( "K7QX", HostCode::urlEncode ( "K7QX" ) );
     EXPECT_EQ ( "a%20b%26c%3D", HostCode::urlEncode ( "a b&c=" ) );
 }

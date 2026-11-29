@@ -2017,15 +2017,10 @@ struct DllMain
         }
     }
 
-    // ExternalIpAddress callbacks
-    void externalIpAddrFound ( ExternalIpAddress *extIpAddr, const string& address ) override
+    void externalIpAddressesUpdated() override
     {
-        DllControllerManager::remoteIP = address;
-    }
-
-    void externalIpAddrUnknown ( ExternalIpAddress *extIpAddr ) override
-    {
-        DllControllerManager::remoteIP = "Unknown";
+        DllControllerManager::remoteIP = !externalIpAddress.ipv4.empty() ? externalIpAddress.ipv4
+                                      : !externalIpAddress.ipv6.empty() ? externalIpAddress.ipv6 : "Unknown";
     }
 
     // DLL callback
@@ -2068,8 +2063,6 @@ struct DllMain
         , externalIpAddress ( this )
     {
         // Timer and controller initialization is not done here because of threading issues
-
-        externalIpAddress.start();
 
         procMan.connectPipe();
 
@@ -2262,6 +2255,7 @@ extern "C" void callback()
 
             // Joystick and timer must be initialized in the main thread
             TimerManager::get().initialize();
+            mainApp->externalIpAddress.start();
             ControllerManager::get().windowHandle = DllHacks::windowHandle;
             ControllerManager::get().initialize ( 0 );
 

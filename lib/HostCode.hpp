@@ -17,8 +17,8 @@
 //
 // The resolved address is never shown or logged: the UI shows the code and the log redacts it (Logger::redact).
 
-#include "HttpGet.hpp"
 #include "Timer.hpp"
+#include "HttpsRequest.hpp"
 #include "IpAddrPort.hpp"
 
 #include <string>
@@ -29,7 +29,7 @@
 #define CODE_LIST               "code_list.txt"
 #endif
 
-#define HOST_CODE_DEFAULT_URL   "http://watch.meltyblood.org/hc"
+#define HOST_CODE_DEFAULT_URL   "https://watch.meltyblood.org/hc"
 #define HOST_CODE_KEEPALIVE_MS  ( 20000 )
 #define HOST_CODE_HTTP_TIMEOUT  ( 3000 )
 #define HOST_CODE_RETRY_MS      ( 5000 )    // first retry after a failure; never ask for a code faster than this
@@ -53,7 +53,7 @@ std::string maskAddress ( const std::string& addrPort, const std::string& code )
 // A parsed registry reply (flat JSON object of strings and numbers)
 struct Reply
 {
-    std::string code, secret, proto, addr, error;
+    std::string code, secret, proto, addr, addr6, error;
     int ttl = 0;
     uint32_t retryAfterMs = 0;
 };
@@ -62,15 +62,15 @@ struct Reply
 bool parseReply ( const std::string& json, Reply& reply );
 
 // The registry URL from the contents of code_list.txt (first line that is not blank or '#'), or the default
-std::string registryUrlFrom ( const std::string& fileContents );
+std::string registryUrlFrom ( const std::string& fileContents, bool ipv6 = false );
 
 // The registry URL in use (reads code_list.txt from the working directory, like lobby_list.txt)
-std::string registryUrl();
+std::string registryUrl ( bool ipv6 = false );
 
 // Percent-encode a query value
 std::string urlEncode ( const std::string& str );
 
-// Resolve a code to an address, blocking (runs its own event loop; call it before a session starts, never inside one).
+// Resolve a code to an address, blocking (call before starting a session).
 // On success sets address, registers the address with Logger::redact and remembers the code (joinedCode).
 bool resolve ( const std::string& code, IpAddrPort& address, std::string& error );
 
@@ -92,6 +92,8 @@ void registerLinks ( const std::string& exePath );
 // The code the current session was joined with, or "" if it was joined by address
 const std::string& joinedCode();
 void clearJoinedCode();
+const IpAddrPort& ipv4Fallback();
+IpAddrPort preferredEndpoint ( const Reply& reply, IpAddrPort& fallback );
 
 } // namespace HostCode
 
@@ -100,8 +102,7 @@ void clearJoinedCode();
 // If the registry can't be reached it keeps retrying in the background (5 s, backing off to 30 s); if the registry
 // forgets the code (a restart, or keep-alives lost for longer than the code's lifetime) it gets a new one.
 class HostCodeKeeper
-    : private HttpGet::Owner
-    , private Timer::Owner
+    : private Timer::Owner
 {
 public:
 
@@ -139,7 +140,7 @@ public:
 
 private:
 
-    std::string _url, _code, _secret;
+    std::string _url, _ipv6Url, _code, _secret;
 
     uint16_t _port = 0;
 
@@ -155,7 +156,7 @@ private:
 
     bool _inMatch = false;
 
-    std::shared_ptr<HttpGet> _httpGet;
+    HttpsRequest _request, _ipv6Registration;
 
     TimerPtr _timer;
 
@@ -169,11 +170,7 @@ private:
 
     void retryLater ( uint32_t ms );
 
-    void httpResponse ( HttpGet *httpGet, int code, const std::string& data, uint32_t remainingBytes ) override;
-
-    void httpFailed ( HttpGet *httpGet ) override;
-
-    void httpProgress ( HttpGet *httpGet, uint32_t receivedBytes, uint32_t totalBytes ) override {}
+    void received ( const HttpsRequest::Response& response );
 
     void timerExpired ( Timer *timer ) override;
 };

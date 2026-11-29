@@ -1563,16 +1563,20 @@ void MainUi::settings()
                 break;
             case 14:
             {
+                const HostClipboard choices[] = { HostClipboard::IPv4, HostClipboard::IPv6, HostClipboard::HostCode };
                 _ui->pushInFront ( new ConsoleUi::Menu ( "Copy when hosting?",
-                { "Code", "IP address" }, "Cancel" ),
+                { "IPv4", "IPv6", "Host code" }, "Cancel" ),
                 { 0, 0 }, true ); // Don't expand but DO clear top
 
-                _ui->top<ConsoleUi::Menu>()->setPosition ( _config.getInteger ( "hostClipboard" ) );
+                const HostClipboard selected = hostClipboard();
+                _ui->top<ConsoleUi::Menu>()->setPosition ( std::find ( std::begin ( choices ), std::end ( choices ), selected )
+                                                          - std::begin ( choices ) );
                 _ui->popUntilUserInput();
 
-                if ( _ui->top()->resultInt >= 0 && _ui->top()->resultInt <= 1 )
+                const int position = _ui->top()->resultInt;
+                if ( position >= 0 && position < 3 )
                 {
-                    _config.setInteger ( "hostClipboard", _ui->top()->resultInt );
+                    _config.setInteger ( "hostClipboard", static_cast<int> ( choices[position] ) );
                     saveConfig();
                 }
 
@@ -2554,6 +2558,14 @@ void MainUi::setMode ( MatchmakingManager *mmm, string mode )
         initialConfig.mode.value = ClientMode::Offline;
     }
     LOG(initialConfig.mode.value);
+}
+
+MainUi::HostClipboard MainUi::hostClipboard() const
+{
+    const int value = _config.getInteger ( "hostClipboard" );
+    if ( value == static_cast<int> ( HostClipboard::IPv4 ) || value == static_cast<int> ( HostClipboard::IPv6 ) )
+        return static_cast<HostClipboard> ( value );
+    return HostClipboard::HostCode;
 }
 
 void MainUi::hostReady() {

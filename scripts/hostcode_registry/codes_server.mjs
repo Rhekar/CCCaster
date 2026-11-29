@@ -34,6 +34,7 @@
 // after free misses, no hit/miss signal while locked, strikes forgotten only after quiet time, a hard miss cap per
 // window. With 786432 codes and at most ~10 misses a minute per IP, guessing live codes is impractical.
 import http from 'node:http';
+import { isIPv6 } from 'node:net';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import fs from 'node:fs';
@@ -258,6 +259,17 @@ export function createRegistry({ allocator = createMemoryAllocator(), guard = cr
             stats.host++;
             return { status: 200, body: { code, secret, ttl: ttlSec } };
         }
+        if (action === 'address6') {
+            const code = normalizeCode(p.code);
+            const r = allocator.valid(code) ? allocator.get(code) : undefined;
+            if (!r || r.proto !== 'cc' || !secretEq(p.secret, r.secret)) return bad('unknown code or wrong secret', 403);
+            if (!isIPv6(ip)) return bad('IPv6 connection required');
+            if (!r.addr.startsWith('[')) {
+                const port = r.addr.slice(r.addr.lastIndexOf(':') + 1);
+                r.addr6 = `[${ip}]:${port}`;
+            }
+            return { status: 200, body: { ok: true } };
+        }
         if (action === 'end') {
             const code = normalizeCode(p.code);
             const r = allocator.valid(code) ? allocator.get(code) : undefined;
@@ -276,7 +288,7 @@ export function createRegistry({ allocator = createMemoryAllocator(), guard = cr
             guard.recordHit(ip, now);
             stats.resolveHit++;
             if (r.proto === 'pc') return { status: 200, body: r.stream ? { proto: 'pc', room: r.room, stream: r.stream } : { proto: 'pc', room: r.room } };
-            return { status: 200, body: { proto: 'cc', addr: r.addr } };
+            return { status: 200, body: { proto: 'cc', addr: r.addr, ...(r.addr6 ? { addr6: r.addr6 } : {}) } };
         }
         return bad('bad action');
     }

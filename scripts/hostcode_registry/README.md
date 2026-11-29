@@ -1,7 +1,7 @@
 # Host code registry
 
 The small HTTP service behind CCCaster's host codes (`K7QX` instead of `IP:port`). CCCaster asks the registry in
-`code_list.txt` (default `http://watch.meltyblood.org/hc`); put your own URL there to use your own registry.
+`code_list.txt` (default `https://watch.meltyblood.org/hc`); put your own URL there to use your own registry.
 
 ```
 node codes_server.mjs --port 7720 --host 0.0.0.0     # Node 18+, no dependencies
@@ -10,7 +10,13 @@ node codes_server_check.mjs                          # tests
 
 Options: `--ttl 60` (seconds a code lives without a keep-alive), `--trust-proxy` (take the client address from
 `CF-Connecting-IP` / `X-Forwarded-For`; only behind your own proxy), `--quiet`, `--cc-format letter4`.
-CCCaster's HTTP client has no TLS, so the registry must answer plain `http://`.
+CCCaster requires an HTTPS registry URL. Run the Node registry on loopback behind a reverse proxy that terminates TLS with a trusted certificate.
+
+To publish both families for one code, configure the primary URL to observe the host's IPv4
+connection and add an IPv6-only HTTPS URL as the second entry in `code_list.txt`.
+Both URLs must reach the same registry process. The client associates the second
+connection's observed IPv6 address with its code. New clients try IPv6 first and
+fall back to the IPv4 address. Older clients continue using `addr`.
 
 ## API (GET, JSON replies)
 
@@ -18,6 +24,7 @@ CCCaster's HTTP client has no TLS, so the registry must answer plain `http://`.
 |---|---|
 | `?action=host&proto=cc&port=P` | `{"code":"K7QX","secret":"<32 hex>","ttl":60}`: a code for the **caller's own address** (taken from the connection; the client never sends one) |
 | `?action=host&proto=cc&code=C&secret=S` | `{"code","ttl"}`: keep-alive (every 20 s); `403` once the code is gone, and the host asks for a new one |
+| `?action=address6&code=C&secret=S` | `{"ok":true}` stores the observed IPv6 address for a code initially registered over IPv4 |
 | `?action=end&code=C&secret=S` | `{"ok":true}`: the code is gone at once |
 | `?action=resolve&code=C` | `{"proto":"cc","addr":"ip:port"}`, `404` unknown, `429 {"retryAfterMs"}` throttled |
 

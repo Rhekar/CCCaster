@@ -1,84 +1,66 @@
 #include "ExternalIpAddress.hpp"
-#include "Logger.hpp"
+#include "StringUtils.hpp"
 
-#include <ws2tcpip.h>
 #include <winsock2.h>
-#include <wininet.h>
-
-#include <vector>
+#include <ws2tcpip.h>
 
 using namespace std;
 
 
-// Unknown IP address
-const string ExternalIpAddress::Unknown = "Unknown";
-
-// Web services to query for external IP address
-static const vector<string> ExternalIpServices =
+static string parseAddress ( const HttpsRequest::Response& response, int family )
 {
-    "http://checkip.amazonaws.com",
-    "http://ipv4.wtfismyip.com/text",
-    "http://ipv4.icanhazip.com",
-    "http://ifcfg.net",
-};
+    if ( response.status != 200 )
+        return "";
 
-
-ExternalIpAddress::ExternalIpAddress ( Owner *owner ) : owner ( owner ) {}
-
-void ExternalIpAddress::httpResponse ( HttpGet *httpGet, int code, const string& data, uint32_t remainingBytes )
-{
-    ASSERT ( _httpGet.get() == httpGet );
-
-    LOG ( "Received HTTP response (%d): '%s'", code, data );
-
-    if ( code != 200 || data.size() < 7 ) // Min IPv4 length, eg "1.1.1.1" TODO actually validate this
-    {
-        httpFailed ( httpGet );
-        return;
-    }
-
-    address = trimmed ( data );
-
-    _httpGet.reset();
-
-    if ( owner )
-        owner->externalIpAddrFound ( this, address );
-}
-
-void ExternalIpAddress::httpFailed ( HttpGet *httpGet )
-{
-    ASSERT ( _httpGet.get() == httpGet );
-
-    LOG ( "HTTP GET failed for: %s", _httpGet->url );
-
-    _httpGet.reset();
-
-    if ( _nextQueryIndex == ExternalIpServices.size() )
-    {
-        address = Unknown;
-
-        if ( owner )
-            owner->externalIpAddrUnknown ( this );
-        return;
-    }
-
-    _httpGet.reset ( new HttpGet ( this, ExternalIpServices[_nextQueryIndex++] ) );
-    _httpGet->start();
+    const string address = trimmed ( response.body );
+    IN6_ADDR parsed = {};
+    char canonical[INET6_ADDRSTRLEN] = {};
+    if ( inet_pton ( family, address.c_str(), &parsed ) != 1
+         || ( family == AF_INET6 && IN6_IS_ADDR_V4MAPPED ( &parsed ) )
+         || !inet_ntop ( family, &parsed, canonical, sizeof ( canonical ) ) )
+        return "";
+    return canonical;
 }
 
 void ExternalIpAddress::start()
 {
-    address.clear();
+    stop();
+    ipv4.clear();
+    ipv6.clear();
 
-    _nextQueryIndex = 1;
+    _ipv4Request.start ( "https://api.ipify.org/", 3000 );
+    _ipv6Request.start ( "https://api6.ipify.org/", 3000 );
 
-    _httpGet.reset ( new HttpGet ( this, ExternalIpServices[0] ) );
-    _httpGet->start();
+    if ( checkingIPv4() || checkingIPv6() )
+    {
+        _timer.reset ( new Timer ( this ) );
+        _timer->start ( 50 );
+    }
+}
+
+void ExternalIpAddress::timerExpired ( Timer *timer )
+{
+    const bool ipv4Ready = _ipv4Request.ready();
+    const bool ipv6Ready = _ipv6Request.ready();
+    if ( ipv4Ready )
+        ipv4 = parseAddress ( _ipv4Request.take(), AF_INET );
+    if ( ipv6Ready )
+        ipv6 = parseAddress ( _ipv6Request.take(), AF_INET6 );
+
+    if ( checkingIPv4() || checkingIPv6() )
+        timer->start ( 50 );
+    else
+        _timer.reset();
+
+    if ( owner && ( ipv4Ready || ipv6Ready ) )
+        owner->externalIpAddressesUpdated();
 }
 
 void ExternalIpAddress::stop()
 {
-    _httpGet.reset();
+    _timer.reset();
+    _ipv4Request.reset();
+    _ipv6Request.reset();
 }
 
 std::vector<std::string> getInternalIpAddresses() {
