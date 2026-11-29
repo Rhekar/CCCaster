@@ -13,8 +13,9 @@ void InvalidateDeviceObjects();
 // Initialize DX from the provided window handle, returns a non-empty error string on failure
 std::string InitDirectX ( void *hwnd );
 
-// Hook the above DX functions, returns a non-empty error string on failure
-std::string HookDirectX();
+// Hook the above DX functions, returns a non-empty error string on failure.
+// useMinHook installs trampolines once instead of rewriting the entry points on every call.
+std::string HookDirectX ( bool useMinHook = false );
 
 // Unhook the hooked DX functions
 void UnhookDirectX();

@@ -62,10 +62,11 @@ struct Reply
 bool parseReply ( const std::string& json, Reply& reply );
 
 // The registry URL from the contents of code_list.txt (first line that is not blank or '#'), or the default
-std::string registryUrlFrom ( const std::string& fileContents, bool ipv6 = false );
+enum class RegistryEndpoint { Primary, IPv6, IPv4 };
+std::string registryUrlFrom ( const std::string& fileContents, RegistryEndpoint endpoint = RegistryEndpoint::Primary );
 
 // The registry URL in use (reads code_list.txt from the working directory, like lobby_list.txt)
-std::string registryUrl ( bool ipv6 = false );
+std::string registryUrl ( RegistryEndpoint endpoint = RegistryEndpoint::Primary );
 
 // Percent-encode a query value
 std::string urlEncode ( const std::string& str );
@@ -140,7 +141,7 @@ public:
 
 private:
 
-    std::string _url, _ipv6Url, _code, _secret;
+    std::string _url, _ipv6Url, _ipv4Url, _code, _secret;
 
     uint16_t _port = 0;
 
@@ -156,7 +157,7 @@ private:
 
     bool _inMatch = false;
 
-    HttpsRequest _request, _ipv6Registration;
+    HttpsRequest _request, _ipv6Registration, _ipv4Registration;
 
     TimerPtr _timer;
 

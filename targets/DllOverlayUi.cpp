@@ -36,6 +36,7 @@ void invalidateOverlayText();
 void renderOverlayText ( IDirect3DDevice9 *device, const D3DVIEWPORT9& viewport );
 
 void initImGui( IDirect3DDevice9 *device );
+void invalidateImGuiDeviceObjects();
 
 void InitializeDirectX ( IDirect3DDevice9 *device )
 {
@@ -58,6 +59,9 @@ void InvalidateDeviceObjects()
     initalizedDirectX = false;
 
     invalidateOverlayText();
+#ifdef LOGGING
+    invalidateImGuiDeviceObjects();
+#endif
 }
 
 // Note: this is called on the SAME thread as the main application thread

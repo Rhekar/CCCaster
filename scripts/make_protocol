@@ -106,6 +106,8 @@ if [ "$SHOULD_REGEN" = "1" ] || [ "$0" -nt "$DIR/Protocol.inlineimpl.hpp" ] \
     | uniq \
     > $DIR/Protocol.include.hpp
 
+  # Only Protocol.cpp includes this implementation file. These methods need
+  # external definitions for vtables emitted by other translation units.
   rm -f $DIR/Protocol.inlineimpl.hpp
 
   grep --extended-regexp "$REGEX" "$@" | grep --invert-match "no-clone" \

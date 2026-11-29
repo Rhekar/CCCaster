@@ -154,8 +154,10 @@ TEST ( HostCode, RegistryUrl )
     EXPECT_EQ ( "https://127.0.0.1:7720/hc", HostCode::registryUrlFrom ( "# local\r\n127.0.0.1:7720/hc\r\n" ) );
     EXPECT_EQ ( "", HostCode::registryUrlFrom ( "http://example.org/hc\nhttp://second/hc\n" ) );
     EXPECT_EQ ( "https://example.org/hc", HostCode::registryUrlFrom ( "https://example.org/hc\n" ) );
-    EXPECT_EQ ( "https://v6.example.org/hc", HostCode::registryUrlFrom ( "https://example.org/hc\n# IPv6\nv6.example.org/hc\n", true ) );
-    EXPECT_EQ ( "", HostCode::registryUrlFrom ( "https://example.org/hc", true ) );
+    EXPECT_EQ ( "https://v6.example.org/hc", HostCode::registryUrlFrom ( "https://example.org/hc\n# IPv6\nv6.example.org/hc\n", HostCode::RegistryEndpoint::IPv6 ) );
+    EXPECT_EQ ( "", HostCode::registryUrlFrom ( "https://example.org/hc", HostCode::RegistryEndpoint::IPv6 ) );
+    EXPECT_EQ ( "https://v4.example.org/hc", HostCode::registryUrlFrom (
+        "https://example.org/hc\nhttps://v6.example.org/hc\nhttps://v4.example.org/hc", HostCode::RegistryEndpoint::IPv4 ) );
     EXPECT_EQ ( "K7QX", HostCode::urlEncode ( "K7QX" ) );
     EXPECT_EQ ( "a%20b%26c%3D", HostCode::urlEncode ( "a b&c=" ) );
 }

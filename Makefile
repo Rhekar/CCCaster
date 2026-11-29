@@ -40,13 +40,15 @@ CONTRIB_C_SRCS = $(wildcard 3rdparty/*.c)
 # Main program sources
 LIB_CPP_SRCS = $(wildcard lib/*.cpp)
 BASE_CPP_SRCS = $(wildcard netplay/*.cpp) $(LIB_CPP_SRCS) $(wildcard sequences/*.cpp)
-MAIN_CPP_SRCS = $(wildcard targets/Main*.cpp tests/*.cpp) $(BASE_CPP_SRCS)
-DLL_CPP_SRCS = $(wildcard targets/Dll*.cpp) $(filter-out lib/ConsoleUi.cpp,$(BASE_CPP_SRCS))
+MAIN_CPP_SRCS = lib/pacing/FrameRateManager.cpp $(wildcard targets/Main*.cpp tests/*.cpp) $(BASE_CPP_SRCS)
+DLL_CPP_SRCS = $(wildcard lib/pacing/*.cpp) $(wildcard targets/Dll*.cpp) $(filter-out lib/ConsoleUi.cpp,$(BASE_CPP_SRCS))
 
 NON_GEN_SRCS = \
 	$(wildcard netplay/*.cpp tools/*.cpp targets/*.cpp lib/*.cpp tests/*.cpp sequences/*.cpp)
 NON_GEN_HEADERS = \
 	$(filter-out lib/Version.%.hpp lib/Protocol.%.hpp,$(wildcard netplay/*.hpp targets/*.hpp lib/*.hpp tests/*.hpp sequences/*.hpp))
+NON_GEN_SRCS += $(wildcard lib/pacing/*.cpp)
+NON_GEN_HEADERS += $(wildcard lib/pacing/*.hpp)
 AUTOGEN_HEADERS = $(wildcard lib/Version.*.hpp lib/Protocol.*.hpp)
 
 # Main program objects

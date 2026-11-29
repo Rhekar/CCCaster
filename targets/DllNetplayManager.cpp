@@ -1,5 +1,6 @@
 #include "DllNetplayManager.hpp"
 #include "DllAsmHacks.hpp"
+#include "DllPacingTrace.hpp"
 #include "ProcessManager.hpp"
 #include "Exceptions.hpp"
 #include "CharacterSelect.hpp"
@@ -836,6 +837,9 @@ void NetplayManager::setInputs ( uint8_t player, const PlayerInputs& playerInput
 
     _inputs[player - 1].set ( playerInputs.getIndex() - _startIndex, playerInputs.getStartFrame(),
                               &playerInputs.inputs[0], playerInputs.size(), checkStartingFromIndex );
+
+    if ( player == _remotePlayer && playerInputs.getIndex() == getIndex() )
+        PacingTrace::remoteEndFrame ( getIndex(), _inputs[player - 1].getEndFrame ( getIndex() - _startIndex ) );
 }
 
 MsgPtr NetplayManager::getBothInputs ( IndexedFrame& pos ) const

@@ -1,0 +1,31 @@
+Deadline pacing module
+
+Ported from the local MBAACC framerate-manager replacement prototype, not from
+an original game reconstruction and not from ver/B. The sources here are
+standalone: building CCCaster does not depend on the MBAACC checkout.
+
+FrameRateManager uses an absolute rational-tick deadline grid. This port adds a
+rateMilliHz constructor argument (default 60000) so fractional requested rates
+such as 59.940 FPS retain integer deadline arithmetic. Inputs from desiredFps
+are rounded to 0.001 FPS. Ordinary late releases do not move the next target;
+one full frame of lateness rebases rather than carrying unbounded catch-up debt.
+
+Win32TimingBackend owns/reuses its timer, balances timeBeginPeriod/timeEndPeriod,
+and releases MMCSS resources. High-resolution mode falls back to the Sleep
+backend if timer creation is unavailable; the DLL logs the actual backend.
+Clock/wait failure falls back to Current Caster for the rest of the launch.
+
+The two new modes run at the existing renderer-return limiter hook. They retain
+Caster's frequency spoof, game sleep behavior, skip/fast-forward handling and
+FPS display path. This change does not install ver/B's after-unlock release
+gate, replace the game's coordinator, or add peer-clock/netplay synchronization.
+They are experimental until live-game and multiplayer validation is complete.
+
+Netplay rephase (CCCaster-specific, not from the prototype): when a frame
+stalls waiting for remote input or RngState, the limiter still waits for that
+frame's deadline but schedules the next one from the actual release. The
+deadline modes then follow the peer after a stall, as Current Caster does,
+instead of catching up to the local grid and stalling again. Local hitches
+are still caught up within one frame.
+
+Tests: FramePacing.* in tests/Test.FramePacing.cpp.

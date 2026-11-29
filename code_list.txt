@@ -3,3 +3,4 @@
 https://watch.meltyblood.org/hc
 
 # Optional second HTTPS URL: an IPv6-only hostname for the same registry.
+# Optional third HTTPS URL: an IPv4-only hostname for the same registry.

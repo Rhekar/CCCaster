@@ -9,6 +9,12 @@
 
 #include <d3dx9.h>
 #include <math.h>
+#include <memory>
+#include <atomic>
+#include <limits>
+#include "pacing/Win32TimingBackend.hpp"
+#include "DllPacingTrace.hpp"
+#include "DllTestOptions.hpp"
 
 #include "DllAsmHacks.hpp"
 
@@ -30,29 +36,181 @@ bool isEnabled = false;
 
 LARGE_INTEGER constBaseFreq = {0};
 
-void enable()
+namespace {
+FrameLimiterMode selectedMode = FrameLimiterMode::CurrentCaster;
+std::atomic<bool> configurationReceived{false};
+std::atomic<FrameLimiterMode> pendingMode{FrameLimiterMode::CurrentCaster};
+bool gameReady = false;
+bool startupFramestep = false;
+bool configurationApplied = false;
+std::unique_ptr<mbaacc::pacing::Win32TimingBackend> deadlineBackend;
+std::unique_ptr<mbaacc::pacing::FrameRateManager> deadlineManager;
+unsigned deadlineRate = 0;
+// Set by the netplay input wait, consumed by the next deadline wait on the same thread.
+bool remoteWaitPending = false;
+
+// W: how long after the frame's release the opponent's input can still make the frame.
+// The rest of the frame period is left for rollback re-runs, update and drawing.
+const int64_t INPUT_WINDOW_MS = 5;
+// End of this frame's input window in QPC ticks; 0 when no window is open.
+int64_t inputWindowEnd = 0;
+// Set when a mode with release-timed input releases a frame; the next input loop then polls in
+// short steps (or until the input window closes). Cleared when that input loop finishes.
+bool releasedForInput = false;
+// Set by waitForFrameStart, cleared by limitFPS: frames that did not pass through the
+// main-loop wait fall back to the wait after Present.
+bool waitedAtFrameStart = false;
+
+int64_t qpcNow()
 {
-    if ( isEnabled )
+    LARGE_INTEGER now;
+    QueryPerformanceCounter ( &now );
+    return now.QuadPart;
+}
+
+// Whether this frame's release is waited for at the top of the main loop instead of after Present.
+// The two frame-start modes always do; the original deadline modes do with CCCASTER_INPUT_WINDOW.
+bool waitsAtFrameStart()
+{
+    static const bool inputWindowOption = testOptionEnabled ( "CCCASTER_INPUT_WINDOW" );
+    if ( !isEnabled )
+        return false;
+
+    switch ( selectedMode )
+    {
+        case FrameLimiterMode::DeadlineFrameStartInputWait:
+        case FrameLimiterMode::DeadlineFrameStart:
+            return true;
+
+        case FrameLimiterMode::DeadlineHighResolution:
+        case FrameLimiterMode::DeadlineSleep:
+            return inputWindowOption;
+
+        default:
+            return false;
+    }
+}
+
+// Whether the release happens before Present and times the next frame's input loop
+bool timesInputFromPresent()
+{
+    return isEnabled && ( selectedMode == FrameLimiterMode::DeadlinePresentInputWait
+                          || selectedMode == FrameLimiterMode::DeadlinePresent );
+}
+
+// Whether input keeps being read until the input window closes after the release
+bool keepsInputWindowOpen()
+{
+    if ( selectedMode == FrameLimiterMode::DeadlinePresentInputWait )
+        return isEnabled;
+
+    return waitsAtFrameStart() && selectedMode != FrameLimiterMode::DeadlineFrameStart;
+}
+
+// A frame was released: time the next input loop from now
+void openInputWindow()
+{
+    releasedForInput = true;
+    inputWindowEnd = keepsInputWindowOpen() ? qpcNow() + constBaseFreq.QuadPart * INPUT_WINDOW_MS / 1000 : 0;
+}
+
+void applyConfiguration()
+{
+    // Options and game initialization can arrive in either order. Install once,
+    // only after both are ready; changing mode requires restarting the game.
+    if (configurationApplied || !gameReady || !configurationReceived.load(std::memory_order_acquire)) return;
+    selectedMode = pendingMode.load(std::memory_order_relaxed);
+    configurationApplied = true;
+    if (startupFramestep || selectedMode == FrameLimiterMode::OriginalGame ||
+        (ProcessManager::isWine() && selectedMode == FrameLimiterMode::CurrentCaster)) {
+        LOG("Pacing: original game (requested '%s', startup framestep=%d)",
+            frameLimiterModeName(selectedMode), startupFramestep);
         return;
-
-
-	QueryPerformanceFrequency(&constBaseFreq);
-
-	// this runs regardless of the setting in caster. why. 
-
-    // TODO find an alternative because this doesn't work on Wine
-    WRITE_ASM_HACK ( AsmHacks::disableFpsLimit );
-    WRITE_ASM_HACK ( AsmHacks::disableFpsCounter );
-
-	// this will call limitfps after present (and the stuff which hooks onto present) exits
-	// it might be better? but it makes my frame counter look worse, for obvious reasons
-	for ( const AsmHacks::Asm& hack : AsmHacks::hookPresentCaller ) {
-		WRITE_ASM_HACK ( hack );
-	}
-
+    }
+    QueryPerformanceFrequency(&constBaseFreq);
+    WRITE_ASM_HACK(AsmHacks::disableFpsLimit);
+    WRITE_ASM_HACK(AsmHacks::disableFpsCounter);
+    for (const AsmHacks::Asm& hack : AsmHacks::hookPresentCaller)
+        WRITE_ASM_HACK(hack);
+    if (PacingTrace::enabled())
+        for (const AsmHacks::Asm& hack : AsmHacks::traceFramePhases)
+            WRITE_ASM_HACK(hack);
     isEnabled = true;
+    LOG("Pacing enabled: %s", frameLimiterModeName(selectedMode));
+}
 
-    LOG ( "Enabling FPS control!" );
+bool waitForDeadline(bool rephase)
+{
+    if (!deadlineBackend) {
+        deadlineBackend.reset(new mbaacc::pacing::Win32TimingBackend);
+        const bool highResolution = selectedMode != FrameLimiterMode::DeadlineSleep;
+        if (!deadlineBackend->Initialize(highResolution)) {
+            LOG("Deadline backend unavailable; using Current Caster for this launch");
+            deadlineBackend.reset();
+            selectedMode = FrameLimiterMode::CurrentCaster;
+            return false;
+        }
+        LOG("Deadline backend: high-resolution=%d MMCSS=%d",
+            deadlineBackend->UsesHighResolutionTimer(), deadlineBackend->UsesMmcss());
+    }
+    // Existing startup/fast-forward paths request an enormous FPS. Do not
+    // convert that sentinel to an integer or retain deadline debt afterward.
+    if (!std::isfinite(desiredFps) || desiredFps <= 0 ||
+        desiredFps > (std::numeric_limits<unsigned>::max() - 0.5) / 1000.0) {
+        deadlineManager.reset();
+        deadlineRate = 0;
+        return true;
+    }
+    const unsigned rate = static_cast<unsigned>(desiredFps * 1000.0 + 0.5);
+    if (!rate) {
+        deadlineManager.reset();
+        return true;
+    }
+    if (!deadlineManager || deadlineRate != rate) {
+        deadlineManager.reset(new mbaacc::pacing::FrameRateManager(*deadlineBackend, rate));
+        deadlineRate = rate;
+    }
+    mbaacc::pacing::FrameSample sample;
+    // After a stall on the peer, follow the peer's phase like Current Caster
+    // does, instead of catching up to the local grid and stalling again.
+    if (deadlineManager->FinishFrame(false, sample, rephase)) return true;
+    LOG("Deadline wait failed; using Current Caster for this launch");
+    deadlineManager.reset();
+    deadlineBackend.reset();
+    selectedMode = FrameLimiterMode::CurrentCaster;
+    return false;
+}
+}
+
+void configure(FrameLimiterMode mode)
+{
+    // IPC may run before or after game initialization. Publish the selection;
+    // the game thread alone installs patches and initializes pacing resources.
+    pendingMode.store(mode, std::memory_order_relaxed);
+    configurationReceived.store(true, std::memory_order_release);
+}
+
+void gameLoaded(bool framestep)
+{
+    gameReady = true;
+    startupFramestep = framestep;
+}
+
+void applyPendingConfiguration()
+{
+    applyConfiguration();
+}
+
+void shutdown()
+{
+    // Called on the game thread that acquired the timer/MMCSS resources.
+    deadlineManager.reset();
+    deadlineBackend.reset();
+}
+
+void remoteInputWaited()
+{
+    remoteWaitPending = true;
 }
 
 void oldCasterFrameLimiter() {
@@ -403,16 +561,86 @@ void updateFPSCounter() {
 
 }
 
-void limitFPS() {
-
-	if ( !isEnabled || *CC_SKIP_FRAMES_ADDR )
+void waitForFrameStart()
+{
+    if ( !waitsAtFrameStart() || *CC_SKIP_FRAMES_ADDR )
         return;
 
+    const bool rephase = remoteWaitPending;
+    remoteWaitPending = false;
+
+    PacingTrace::limiterEnter ( static_cast<uint8_t> ( selectedMode ) );
+    const bool waited = waitForDeadline ( rephase );
+    PacingTrace::limiterExit();
+
+    // No manager means fast-forward or loading, which runs unpaced and has no window
+    if ( !waited || !deadlineManager )
+        return;
+
+    waitedAtFrameStart = true;
+    openInputWindow();
+}
+
+int inputPollTimeout ( bool local )
+{
+    if ( !releasedForInput )
+        return POLL_TIMEOUT;
+
+    // No opponent to wait for, or no window to keep open: check for input every millisecond
+    if ( local || !inputWindowEnd )
+        return 1;
+
+    const int64_t left = inputWindowEnd - qpcNow();
+    if ( left <= 0 )
+        return 1;
+
+    // Round up so the poll covers the whole window
+    return static_cast<int> ( ( left * 1000 + constBaseFreq.QuadPart - 1 ) / constBaseFreq.QuadPart );
+}
+
+bool inputWindowOpen()
+{
+    return inputWindowEnd && qpcNow() < inputWindowEnd;
+}
+
+bool readsPendingInputOnly()
+{
+    return releasedForInput && !inputWindowEnd;
+}
+
+void inputLoopDone()
+{
+    releasedForInput = false;
+    inputWindowEnd = 0;
+}
+
+void limitFPS() {
+
+    // A frame that already waited at the top of the main loop is released; Present stays immediate
+    if (waitedAtFrameStart && !*CC_SKIP_FRAMES_ADDR) {
+        waitedAtFrameStart = false;
+        updateFPSCounter();
+        return;
+    }
+    waitedAtFrameStart = false;
+
+    const bool rephase = remoteWaitPending;
+    remoteWaitPending = false;
+    if (!isEnabled || *CC_SKIP_FRAMES_ADDR) {
+        deadlineManager.reset();
+        return;
+    }
+
 	//oldCasterFrameLimiter();
-	
+
 	//newCasterFrameLimiter();
 
-    newerCasterFrameLimiter();
+    PacingTrace::limiterEnter(static_cast<uint8_t>(selectedMode));
+    if (selectedMode == FrameLimiterMode::CurrentCaster || !waitForDeadline(rephase))
+        newerCasterFrameLimiter();
+    else if (timesInputFromPresent() && deadlineManager)
+        openInputWindow();
+    PacingTrace::limiterExit();
 
     updateFPSCounter();
 

@@ -5,6 +5,8 @@
 #include "Logger.hpp"
 #include "DllTrialManager.hpp"
 #include "DllFrameRate.hpp"
+#include "DllPacingTrace.hpp"
+#include "DllD3DProfile.hpp"
 
 #include <windows.h>
 #include <d3dx9.h>
@@ -585,6 +587,185 @@ void _naked_paletteCallback() {
 
 void presentFuncCaller() {
 	DllFrameRate::limitFPS();
+}
+
+void presentCallStarted() {
+	DllD3DProfile::frameEnd();
+	PacingTrace::presentStart();
+}
+
+void updatePhaseStarted() {
+	PacingTrace::updateStart();
+}
+
+void prepPhaseStarted() {
+	PacingTrace::prepStart();
+}
+
+void drawPhaseStarted() {
+	PacingTrace::drawStart();
+}
+
+// Each phase stub replaces a call in GoesToGameLoop0. The stack still holds the game's
+// return address and arguments, so after saving the time it jumps to the original function.
+
+void _naked_updatePhase() {
+	PUSH_ALL;
+	updatePhaseStarted();
+	POP_ALL;
+	__asmStart R"(
+		push 0x00432c50;
+		ret;
+	)" __asmEnd
+}
+
+void _naked_prepPhase() {
+	PUSH_ALL;
+	prepPhaseStarted();
+	POP_ALL;
+	__asmStart R"(
+		push 0x004330c0;
+		ret;
+	)" __asmEnd
+}
+
+void _naked_drawPhase() {
+	PUSH_ALL;
+	drawPhaseStarted();
+	POP_ALL;
+	__asmStart R"(
+		push 0x00433490;
+		ret;
+	)" __asmEnd
+}
+
+void peekStarted() {
+	PacingTrace::peekStart();
+}
+
+void peekEnded() {
+	PacingTrace::peekEnd();
+}
+
+void dispatchStarted ( const MSG *msg ) {
+	PacingTrace::dispatchStart ( msg->message );
+}
+
+void dispatchEnded() {
+	PacingTrace::dispatchEnd();
+}
+
+void gameLoopStarted() {
+	PacingTrace::gameLoopStart();
+}
+
+void inputMapStarted() {
+	PacingTrace::inputMapStart();
+}
+
+void _naked_peekMessage() {
+
+	// patched at 0x0040d336 over "push 0; push esi; call edi": PeekMessageA, whose last three
+	// arguments the loop has already pushed. Continues at 0x0040d33b with the result in eax.
+
+	PUSH_ALL;
+	peekStarted();
+	POP_ALL;
+	__asmStart R"(
+		push 0;
+		push esi;
+		call edi;
+	)" __asmEnd
+	PUSH_ALL;
+	peekEnded();
+	POP_ALL;
+	__asmStart R"(
+		push 0x0040d33b;
+		ret;
+	)" __asmEnd
+}
+
+void _naked_dispatchMessage() {
+
+	// patched at 0x0040d33f over "push esi; call ebx; push esi; call ebp; jmp 0x0040d370":
+	// TranslateMessage and DispatchMessageA on the MSG at esi
+
+	PUSH_ALL;
+	__asmStart R"(
+		push esi;
+		call _dispatchStarted;
+		add esp, 0x4;
+	)" __asmEnd
+	POP_ALL;
+	__asmStart R"(
+		push esi;
+		call ebx;
+		push esi;
+		call ebp;
+	)" __asmEnd
+	PUSH_ALL;
+	dispatchEnded();
+	POP_ALL;
+	__asmStart R"(
+		push 0x0040d370;
+		ret;
+	)" __asmEnd
+}
+
+void _naked_gameLoopStart() {
+	PUSH_ALL;
+	gameLoopStarted();
+	POP_ALL;
+	__asmStart R"(
+		push 0x0040e390;
+		ret;
+	)" __asmEnd
+}
+
+void _naked_inputMapStart() {
+	PUSH_ALL;
+	inputMapStarted();
+	POP_ALL;
+	__asmStart R"(
+		push 0x0048e0a0;
+		ret;
+	)" __asmEnd
+}
+
+void presentCallEnded() {
+	PacingTrace::presentEnd();
+}
+
+void _naked_presentCall() {
+
+	// patched at 0x004bdd03; the x87 stack is empty here and flags are not live
+
+	PUSH_ALL;
+	presentCallStarted();
+	POP_ALL;
+
+	// The original call: device->Present(0, 0, 0, 0), device at [edi + 4], vtable slot 17
+	__asmStart R"(
+		mov eax, dword ptr [edi + 0x4];
+		mov ecx, dword ptr [eax];
+		mov edx, dword ptr [ecx + 0x44];
+		push 0;
+		push 0;
+		push 0;
+		push 0;
+		push eax;
+		call edx;
+	)" __asmEnd
+
+	PUSH_ALL;
+	presentCallEnded();
+	POP_ALL;
+
+	// Resume after the original call
+	__asmStart R"(
+		push 0x004bdd16;
+		ret;
+	)" __asmEnd
 }
 
 void _naked_presentFuncCaller() {

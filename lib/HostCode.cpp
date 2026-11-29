@@ -208,36 +208,36 @@ bool parseReply ( const string& json, Reply& reply )
     return false;
 }
 
-string registryUrlFrom ( const string& fileContents, bool ipv6 )
+string registryUrlFrom ( const string& fileContents, RegistryEndpoint endpoint )
 {
     stringstream ss ( fileContents );
     string line;
-    bool skipPrimary = ipv6;
+    unsigned entriesToSkip = static_cast<unsigned> ( endpoint );
     while ( getline ( ss, line ) )
     {
         line = trimmed ( line );
         if ( line.empty() || line[0] == '#' )
             continue;
-        if ( skipPrimary )
+        if ( entriesToSkip )
         {
-            skipPrimary = false;
+            --entriesToSkip;
             continue;
         }
         if ( line.find ( "://" ) == string::npos )
             return "https://" + line;
         return line.compare ( 0, 8, "https://" ) == 0 ? line : "";
     }
-    return ipv6 ? "" : HOST_CODE_DEFAULT_URL;
+    return endpoint == RegistryEndpoint::Primary ? HOST_CODE_DEFAULT_URL : "";
 }
 
-string registryUrl ( bool ipv6 )
+string registryUrl ( RegistryEndpoint endpoint )
 {
     ifstream in ( CODE_LIST );
     if ( !in.good() )
-        return ipv6 ? "" : HOST_CODE_DEFAULT_URL;
+        return endpoint == RegistryEndpoint::Primary ? HOST_CODE_DEFAULT_URL : "";
     stringstream ss;
     ss << in.rdbuf();
-    return registryUrlFrom ( ss.str(), ipv6 );
+    return registryUrlFrom ( ss.str(), endpoint );
 }
 
 string urlEncode ( const string& str )
@@ -382,7 +382,8 @@ bool resolve ( const string& codeText, IpAddrPort& address, string& error )
 void HostCodeKeeper::start ( uint16_t port )
 {
     _url = HostCode::registryUrl();
-    _ipv6Url = HostCode::registryUrl ( true );
+    _ipv6Url = HostCode::registryUrl ( HostCode::RegistryEndpoint::IPv6 );
+    _ipv4Url = HostCode::registryUrl ( HostCode::RegistryEndpoint::IPv4 );
     _port = port;
     _code.clear();
     _secret.clear();
@@ -498,10 +499,16 @@ void HostCodeKeeper::received ( const HttpsRequest::Response& response )
         _failures = 0;
         _lastOk = TimerManager::get().getNow ( true );
 
-        if ( !_ipv6Url.empty() && !_secret.empty() && ( !_ipv6Registration.pending() || _ipv6Registration.ready() ) )
-            _ipv6Registration.start ( HostCode::withQuery ( _ipv6Url,
-                "action=address6&code=" + HostCode::urlEncode ( _code ) + "&secret=" + HostCode::urlEncode ( _secret ) ),
-                HOST_CODE_HTTP_TIMEOUT );
+        const auto registerAddress = [&] ( HttpsRequest& request, const string& url, const char* action ) {
+            if ( url.empty() || _secret.empty() || ( request.pending() && !request.ready() ) )
+                return;
+
+            const string query = string ( "action=" ) + action + "&code=" + HostCode::urlEncode ( _code )
+                                 + "&secret=" + HostCode::urlEncode ( _secret );
+            request.start ( HostCode::withQuery ( url, query ), HOST_CODE_HTTP_TIMEOUT );
+        };
+        registerAddress ( _ipv6Registration, _ipv6Url, "address6" );
+        registerAddress ( _ipv4Registration, _ipv4Url, "address4" );
 
         retryLater ( min<uint32_t> ( HOST_CODE_KEEPALIVE_MS, _ttlMs / 3 ) );
 
@@ -563,6 +570,7 @@ void HostCodeKeeper::stop()
     _timer.reset();
     _request.reset();
     _ipv6Registration.reset();
+    _ipv4Registration.reset();
 
     if ( ! _code.empty() && ! _secret.empty() )
     {

@@ -14,6 +14,8 @@
 #include "SpectatorManager.hpp"
 #include "DllControllerManager.hpp"
 #include "DllFrameRate.hpp"
+#include "DllPacingTrace.hpp"
+#include "DllD3DProfile.hpp"
 #include "ReplayManager.hpp"
 #include "DllRollbackManager.hpp"
 #include "DllTrialManager.hpp"
@@ -31,6 +33,8 @@ using namespace std;
 
 // The main log file path
 #define LOG_FILE                    FOLDER "dll.log"
+#define PACING_TRACE_FILE           FOLDER "pacing_trace.csv"
+#define D3D_PROFILE_FILE            FOLDER "d3d_profile.csv"
 
 // The number of milliseconds to poll for events each frame
 //#define POLL_TIMEOUT                ( 3 ) // moved to DllFrameRate
@@ -46,6 +50,10 @@ using namespace std;
 
 // The number of milliseconds before resending inputs while waiting for more inputs
 #define RESEND_INPUTS_INTERVAL      ( 100 )
+
+// No-input-wait pacing modes: while stalled on the opponent, wait at most this many milliseconds
+// for the next event before checking again (the wait ends as soon as a packet arrives)
+#define INPUT_STALL_WAIT            ( 10 )
 
 // The maximum number of milliseconds to wait for inputs before timeout
 #define MAX_WAIT_INPUTS_INTERVAL    ( 10000 )
@@ -125,6 +133,9 @@ struct DllMain
 
     // ChangeMonitor for CC_WORLD_TIMER_ADDR
     RefChangeMonitor<Variable, uint32_t> worldTimerMoniter;
+
+    // World timer value of the last callback that waited for its frame release
+    uint32_t pacedWorldTime = 0xFFFFFFFF;
 
     // Timer for resending inputs while waiting
     TimerPtr resendTimer;
@@ -212,7 +223,9 @@ struct DllMain
                 if ( netMan.getRollback() )
                 {
                     // Only save rollback states in-game
+                    const int64_t saveStart = PacingTrace::now();
                     rollMan.saveState ( netMan );
+                    PacingTrace::addSaveTicks ( PacingTrace::now() - saveStart );
 
                     // Delayed round over check
                     if ( roundOverTimer > 0 )
@@ -548,10 +561,21 @@ struct DllMain
         if ( rollbackTimer == minRollbackSpacing )
             netMan.clearLastChangedFrame();
 
+        bool waitedForRemote = false;
+        uint32_t inputPolls = 0;
+
+        // In the no-input-wait modes, read what has already arrived and go on; only a stall waits
+        const bool pendingInputOnly = DllFrameRate::readsPendingInputOnly();
+
        for ( ;; )
         {
+            ++inputPolls;
+
             // Poll until we are ready to run
-            if ( ! EventManager::get().poll ( DllFrameRate::POLL_TIMEOUT ) ) // this one poll will take that many ms. this... could this be decreased, or adjusted dynamically?
+            const bool polled = pendingInputOnly
+                                ? EventManager::get().pollPending ( inputPolls == 1 ? 0 : INPUT_STALL_WAIT )
+                                : EventManager::get().poll ( DllFrameRate::inputPollTimeout ( clientMode.isLocal() ) ); // this one poll will take that many ms. this... could this be decreased, or adjusted dynamically?
+            if ( ! polled )
             {
                 appState = AppState::Stopping;
                 return;
@@ -563,6 +587,18 @@ struct DllMain
 
             // Check if we are ready to continue running, ie not waiting on remote input or RngState
             const bool ready = ( netMan.isRemoteInputReady() && netMan.isRngStateReady ( shouldSyncRngState ) );
+
+            // With the input window, keep taking the opponent's input until the window closes,
+            // so the update starts at the same point in every frame
+            if ( ready && DllFrameRate::inputWindowOpen() )
+                continue;
+
+            // Tell the deadline limiters this frame stalled on the peer
+            if ( ! ready )
+            {
+                DllFrameRate::remoteInputWaited();
+                waitedForRemote = true;
+            }
 
             // Don't resend inputs in spectator mode
             if ( clientMode.isSpectate() )
@@ -591,6 +627,9 @@ struct DllMain
             }
         }
 
+        DllFrameRate::inputLoopDone();
+        PacingTrace::pollDone ( waitedForRemote, inputPolls );
+
         if ( rollbackTimer < minRollbackSpacing )
         {
             --rollbackTimer;
@@ -613,6 +652,8 @@ struct DllMain
 
             LOG_SYNC ( "rollbacking input: 0x%04x 0x%04x", netMan.getRawInput ( 1 ), netMan.getRawInput ( 2 ) );
             // Reset the game state (this resets game state AND netMan state)
+            PacingTrace::rollback ( netMan.getIndexedFrame().parts.frame - netMan.getLastChangedFrame().parts.frame );
+
             if ( rollMan.loadState ( netMan.getLastChangedFrame(), netMan ) )
             {
                 // Start fast-forwarding now
@@ -945,7 +986,11 @@ struct DllMain
         // misprediction during or right after a re-run can only fall back to the state from before the rollback, and the
         // rollback depth grows past the configured window. The inputs are the corrected ones, same as a normal frame.
         if ( netMan.getState().value == NetplayState::InGame && netMan.getRollback() )
+        {
+            const int64_t saveStart = PacingTrace::now();
             rollMan.saveState ( netMan, false );
+            PacingTrace::addSaveTicks ( PacingTrace::now() - saveStart );
+        }
 
         if ( netMan.getIndexedFrame().value >= fastFwdStopFrame.value )
         {
@@ -997,6 +1042,14 @@ struct DllMain
         if ( netMan.isInRollback() && netMan.getFrame() > CC_PRE_GAME_INTRO_FRAMES && *CC_INTRO_STATE_ADDR )
             *CC_INTRO_STATE_ADDR = 0;
 
+        // Offline and broadcast games are traced too; their arrival column stays empty.
+        // Character select is traced as well, marked by the state column.
+        if ( ( clientMode.isNetplay() || clientMode.isLocal() )
+                && ( netMan.isInGame() || netMan.getState() == NetplayState::CharaSelect ) )
+            PacingTrace::frameStart ( netMan.getIndex(), netMan.getFrame(),
+                                      fastFwdStopFrame.value ? PacingTrace::RerunFrame : PacingTrace::NormalFrame,
+                                      netMan.getDelay(), netMan.getRollback(), netMan.getState().value );
+
         // Perform the frame step
         if ( fastFwdStopFrame.value )
             frameStepRerun();
@@ -1029,6 +1082,14 @@ struct DllMain
 
             delayedStop ( ERROR_INTERNAL );
             return;
+        }
+
+        // Write the pacing trace between rounds and after character select, not during play
+        if ( ( netMan.getState() == NetplayState::InGame || netMan.getState() == NetplayState::CharaSelect )
+                && state != netMan.getState() )
+        {
+            PacingTrace::flush ( ProcessManager::appDir + PACING_TRACE_FILE );
+            DllD3DProfile::flush ( ProcessManager::appDir + D3D_PROFILE_FILE );
         }
 
         // Close the overlay if not mapping
@@ -1615,11 +1676,7 @@ struct DllMain
                 } else {
                     netMan.autoReplaySave = false;
                 }
-                if ( ProcessManager::isWine() || options[Options::FrameLimiter] ) {
-
-                } else {
-                    DllFrameRate::enable();
-                }
+                DllFrameRate::configure(frameLimiterMode(options[Options::FrameLimiter]));
 
                 // Enable/Disable stage animations
                 if ( options[Options::StageAnimations] ) // is this.. the right place to be writing this?
@@ -2049,6 +2106,16 @@ struct DllMain
         if ( appState != AppState::Polling )
             return;
 
+        // Deadline modes with the input window wait for this frame's release here, before input is read.
+        // Rollback re-runs are not paced. The game's message loop calls back again after each window
+        // message in the same frame; only the first callback of a frame waits, or every key press
+        // would cost a whole frame.
+        if ( ! fastFwdStopFrame.value && *CC_WORLD_TIMER_ADDR != pacedWorldTime )
+        {
+            pacedWorldTime = *CC_WORLD_TIMER_ADDR;
+            DllFrameRate::waitForFrameStart();
+        }
+
         // Check if the world timer changed, this calls changedValue if changed, which calls frameStep
 
 		ASMNOP;
@@ -2213,6 +2280,10 @@ extern "C" BOOL APIENTRY DllMain ( HMODULE, DWORD reason, LPVOID )
 
             SetThreadExecutionState ( ES_CONTINUOUS );
 
+            // Closing the game window comes here without the callback's exit path
+            PacingTrace::flush ( ProcessManager::appDir + PACING_TRACE_FILE );
+            DllD3DProfile::flush ( ProcessManager::appDir + D3D_PROFILE_FILE );
+
             appState = AppState::Stopping;
             EventManager::get().release();
             exit ( 0 );
@@ -2264,9 +2335,11 @@ extern "C" void callback()
             appState = AppState::Polling;
         }
 
+        DllFrameRate::applyPendingConfiguration();
         ASSERT ( mainApp.get() != 0 );
 
         mainApp->callback();
+        PacingTrace::callbackEnd();
     }
     catch ( const Exception& exc )
     {
@@ -2291,6 +2364,9 @@ extern "C" void callback()
         LOG ( "Exiting" );
 
         // Joystick must be deinitialized on the main thread it was initialized
+        DllFrameRate::shutdown();
+        PacingTrace::flush ( ProcessManager::appDir + PACING_TRACE_FILE );
+        DllD3DProfile::flush ( ProcessManager::appDir + D3D_PROFILE_FILE );
         ControllerManager::get().deinitialize();
         deinitialize();
 

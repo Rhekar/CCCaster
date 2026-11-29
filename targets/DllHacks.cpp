@@ -7,7 +7,9 @@
 #include "MouseManager.hpp"
 #include "ControllerManager.hpp"
 #include "DllFrameRate.hpp"
+#include "DllTestOptions.hpp"
 #include "DllExceptionHandler.hpp"
+#include "DllShaderLrpFix.hpp"
 
 #include "D3DHook.h"
 
@@ -16,6 +18,8 @@
 #include <windowsx.h>
 #include <dbt.h>
 #include <MinHook.h>
+#include <cstdlib>
+#include <cstring>
 
 using namespace std;
 using namespace AsmHacks;
@@ -32,6 +36,11 @@ namespace DllHacks
 
 void initializePreLoad()
 {
+    // Before the game creates its device. Set CCCASTER_WINE_LRP_FIX=0 to turn it off.
+    const char *lrpFix = getenv ( "CCCASTER_WINE_LRP_FIX" );
+    if ( ProcessManager::isWine() && ! ( lrpFix && strcmp ( lrpFix, "0" ) == 0 ) )
+        DllShaderLrpFix::install();
+
     for ( const Asm& hack : hookMainLoop )
         WRITE_ASM_HACK ( hack );
 
@@ -210,8 +219,9 @@ void initializePostLoad()
         LOG ( "RegisterDeviceNotification failed: %s", WinException::getLastError() );
 
     // Hook the game's WindowProc
+    // The Wine lrp fix may have initialized MinHook already
     MH_STATUS status = MH_Initialize();
-    if ( status != MH_OK )
+    if ( status != MH_OK && status != MH_ERROR_ALREADY_INITIALIZED )
         LOG ( "Initialize failed: %s", MH_StatusString ( status ) );
 
     status = MH_CREATE_HOOK ( WindowProc );
@@ -223,22 +233,31 @@ void initializePostLoad()
         LOG ( "Enable hook failed: %s", MH_StatusString ( status ) );
 
     bool loadFramestep = ( GetAsyncKeyState ( VK_F8 ) & 0x8000 ) == 0x8000;
-    // We can't hook DirectX calls on Wine (yet?).
-    if ( ProcessManager::isWine() || loadFramestep )
+    DllFrameRate::gameLoaded(loadFramestep);
+    // DirectX hooks are skipped on Wine unless CCCASTER_WINE_D3D_HOOKS is set (experimental).
+    const bool hookOnWine = ProcessManager::isWine() && optInOptionEnabled ( "CCCASTER_WINE_D3D_HOOKS" );
+    if ( hookOnWine )
+        LOG ( "Wine: installing DirectX hooks (CCCASTER_WINE_D3D_HOOKS)" );
+
+    if ( ( ProcessManager::isWine() && ! hookOnWine ) || loadFramestep )
     {
         return;
     }
-
-    // Apparently this needs to be applied AFTER the game loads
-    // TODO: Make toggle
-    DllFrameRate::enable();
 
     // Hook the game's DirectX calls
     string err;
     if ( ! ( err = InitDirectX ( windowHandle ) ).empty() )
         LOG ( "InitDirectX failed: %s", err );
-    else if ( ! ( err = HookDirectX() ).empty() )
-        LOG ( "HookDirectX failed: %s", err );
+    else
+    {
+        // MinHook on Wine; elsewhere only when CCCASTER_D3D_MINHOOK is set (experimental)
+        const bool useMinHook = hookOnWine || optInOptionEnabled ( "CCCASTER_D3D_MINHOOK" );
+
+        if ( ! ( err = HookDirectX ( useMinHook ) ).empty() )
+            LOG ( "HookDirectX failed: %s", err );
+        else
+            LOG ( "DirectX hooks installed (%s)", useMinHook ? "MinHook" : "code swap" );
+    }
 }
 
 void deinitialize()

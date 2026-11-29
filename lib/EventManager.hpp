@@ -25,6 +25,11 @@ public:
     // Poll for events instead of start / stop, returns false if the EventManager has been stopped
     bool poll ( uint64_t timeout );
 
+    // Handle the events that are already waiting (due timers, then every readable socket until
+    // none is left) and return without blocking. With a wait timeout, first block until the next
+    // event or due timer, at most that long. Returns false if the EventManager has been stopped.
+    bool pollPending ( uint64_t waitTimeout = 0 );
+
     // Start the EventManager, blocks until stop is called
     void start();
 

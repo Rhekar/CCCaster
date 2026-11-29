@@ -271,8 +271,34 @@ static const Asm disableFpsLimit = { CC_PERF_FREQ_ADDR, { INLINE_DWORD ( 1 ), IN
 static const Asm disableFpsCounter = { ( void * ) 0x41FD43, INLINE_NOP_THREE_TIMES };
 
 __attribute__((naked, noinline)) void _naked_presentFuncCaller();
+__attribute__((naked, noinline)) void _naked_presentCall();
+__attribute__((naked, noinline)) void _naked_updatePhase();
+__attribute__((naked, noinline)) void _naked_prepPhase();
+__attribute__((naked, noinline)) void _naked_drawPhase();
+__attribute__((naked, noinline)) void _naked_peekMessage();
+__attribute__((naked, noinline)) void _naked_dispatchMessage();
+__attribute__((naked, noinline)) void _naked_gameLoopStart();
+__attribute__((naked, noinline)) void _naked_inputMapStart();
+extern "C" __attribute__((noinline, cdecl)) void dispatchStarted ( const MSG *msg );
+
+// Pacing trace only: the calls in GoesToGameLoop0 (0x0040e390) that start each phase of a frame.
+// Each stub records a timestamp and jumps to the original function, which returns to the game.
+static const AsmList traceFramePhases = {
+	PATCHCALL(0x0040e471, _naked_updatePhase), // GoesToGameLoop1_advanceFrame (0x00432c50)
+	PATCHCALL(0x0040e494, _naked_prepPhase),   // render list setup (0x004330c0)
+	PATCHCALL(0x0040e499, _naked_drawPhase),   // callsImportantDraw1 (0x00433490)
+
+	// The main message loop in GameStart (0x0040d310) and the start of GoesToGameLoop0
+	PATCHJUMP(0x0040d336, _naked_peekMessage),     // PeekMessageA
+	PATCHJUMP(0x0040d33f, _naked_dispatchMessage), // TranslateMessage, DispatchMessageA
+	PATCHCALL(0x0040d350, _naked_gameLoopStart),   // GoesToGameLoop0 (0x0040e390)
+	PATCHCALL(0x0040e410, _naked_inputMapStart),   // dawgNoClueMaybeConfirmCance (0x0048e0a0), per-player input mapping
+};
 
 static const AsmList hookPresentCaller = { // rets taken from func 0x004bdbc0
+	// The game's IDirect3DDevice9::Present call (0x004bdd03-0x004bdd15), timed for the pacing trace
+	PATCHJUMP(0x004bdd03, _naked_presentCall),
+
 	PATCHJUMP(0x004bdd4a, _naked_presentFuncCaller),
 	PATCHJUMP(0x004bdd6c, _naked_presentFuncCaller),
 	PATCHJUMP(0x004bdd9d, _naked_presentFuncCaller),

@@ -54,9 +54,9 @@ struct Main
 
 struct AutoManager
 {
-    bool doDeinit;
+    const bool doDeinit;
 
-    AutoManager()
+    AutoManager() : doDeinit ( !EventManager::get().isRunning() )
     {
         TimerManager::get().initialize();
         SocketManager::get().initialize();
@@ -80,7 +80,6 @@ struct AutoManager
     ~AutoManager()
     {
         KeyboardManager::get().unhook();
-        // TODO: Figure out a cleaner way of doing this
         if ( doDeinit ) {
             SocketManager::get().deinitialize();
             TimerManager::get().deinitialize();

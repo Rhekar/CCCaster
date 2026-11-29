@@ -351,7 +351,18 @@ ConsoleUi::ConsoleUi ( const string& title, bool isWine )
     SetConsoleOutputCP ( 437 );
 
     if ( isWine )
+    {
+        // wineconsole opens 80 columns wide, too narrow for the netplay prompt beside the
+        // main menu (17 + 66 columns). Widen the layout and the console to match.
+        MAXSCREENX = 100;
+
+        HANDLE handle = GetStdHandle ( STD_OUTPUT_HANDLE );
+        SetConsoleScreenBufferSize ( handle, MAX_SCREEN_SIZE );
+
+        SMALL_RECT window = { 0, 0, short ( MAXSCREENX - 1 ), short ( MAXSCREENY - 1 ) };
+        SetConsoleWindowInfo ( handle, TRUE, &window );
         return;
+    }
 
     // Undocumented console font functions:
     // http://blogs.microsoft.co.il/blogs/pavely/archive/2009/07/23/changing-console-fonts.aspx

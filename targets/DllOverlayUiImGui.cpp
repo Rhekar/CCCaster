@@ -18,6 +18,11 @@ extern bool doEndScene;
 extern bool initalizedDirectX;
 
 void initImGui( IDirect3DDevice9 *device ) {
+    // Called again after every device Reset. The context and both backends
+    // survive a Reset; ImGui_ImplDX9_NewFrame recreates the device objects.
+    if ( context )
+        return;
+
     IMGUI_CHECKVERSION();
     context = ImGui::CreateContext();
     void* windowHandle = ProcessManager::findWindow ( CC_TITLE );
@@ -56,6 +61,13 @@ void initImGui( IDirect3DDevice9 *device ) {
 
     // Main loop
     bool done = false;
+}
+
+// Release ImGui's D3DPOOL_DEFAULT buffers and font texture before a device
+// Reset; IDirect3DDevice9::Reset fails while any default-pool resource exists.
+void invalidateImGuiDeviceObjects() {
+    if ( context )
+        ::ImGui_ImplDX9_InvalidateDeviceObjects();
 }
 
 void EndScene ( IDirect3DDevice9 *device ) {

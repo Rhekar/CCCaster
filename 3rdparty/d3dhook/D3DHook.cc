@@ -3,6 +3,7 @@
 #include <IRefPtr.h>
 #include <CDllFile.h>
 #include <CHookJump.h>
+#include <MinHook.h>
 
 #include <windows.h>
 #include <d3d9.h>
@@ -57,6 +58,17 @@ PFN_DX9_RESET   s_D3D9_Reset = 0;
 PFN_DX9_PRESENT s_D3D9_Present = 0;
 PFN_DX9_ENDSCENE s_D3D9_EndScene = 0;
 
+// MinHook installs each hook once with a trampoline. CHookJump instead puts the
+// original bytes back before every call and the jump back after it, which is
+// self-modifying code on every Present/EndScene call.
+static bool s_useMinHook = false;
+
+// What the hooks call for the real method: the MinHook trampoline, or the
+// original entry point (CHookJump has just restored its bytes).
+static PFN_DX9_RESET    s_call_Reset = 0;
+static PFN_DX9_PRESENT  s_call_Present = 0;
+static PFN_DX9_ENDSCENE s_call_EndScene = 0;
+
 EXTERN_C ULONG __declspec ( dllexport ) __stdcall DX9_AddRef ( IDirect3DDevice9 *pDevice )
 {
     // New AddRef function
@@ -102,6 +114,17 @@ EXTERN_C ULONG __declspec ( dllexport ) __stdcall DX9_Release ( IDirect3DDevice9
     return g_iRefCount;
 }
 
+// Device vtables can live in read-only memory (they do in Wine's d3d9), so make
+// the slot writable for the store and restore its protection afterwards.
+static void writeVTableEntry ( UINT_PTR *slot, UINT_PTR value )
+{
+    DWORD oldProtection = 0;
+    if ( ! ::VirtualProtect ( slot, sizeof ( *slot ), PAGE_EXECUTE_READWRITE, &oldProtection ) )
+        return;
+    *slot = value;
+    ::VirtualProtect ( slot, sizeof ( *slot ), oldProtection, &oldProtection );
+}
+
 void DX9_HooksInit ( IDirect3DDevice9 *pDevice )
 {
     UINT_PTR *pVTable = ( UINT_PTR * ) ( * ( ( UINT_PTR * ) pDevice ) );
@@ -114,11 +137,11 @@ void DX9_HooksInit ( IDirect3DDevice9 *pDevice )
 
     // hook AddRef method
     s_D3D9_AddRef = ( PFN_DX9_ADDREF ) ( *m_Hook_AddRef );
-    *m_Hook_AddRef = ( UINT_PTR ) DX9_AddRef;
+    writeVTableEntry ( m_Hook_AddRef, ( UINT_PTR ) DX9_AddRef );
 
     // hook Release method
     s_D3D9_Release = ( PFN_DX9_RELEASE ) ( *m_Hook_Release );
-    *m_Hook_Release = ( UINT_PTR ) DX9_Release;
+    writeVTableEntry ( m_Hook_Release, ( UINT_PTR ) DX9_Release );
 }
 
 void __attribute__ ((noinline)) DX9_HooksVerify ( IDirect3DDevice9 *pDevice )
@@ -135,12 +158,12 @@ void __attribute__ ((noinline)) DX9_HooksVerify ( IDirect3DDevice9 *pDevice )
     assert ( pVTable );
     if ( pVTable[INTF_AddRef] == ( UINT_PTR ) s_D3D9_AddRef )
     {
-        pVTable[INTF_AddRef] = ( UINT_PTR ) DX9_AddRef;
+        writeVTableEntry ( &pVTable[INTF_AddRef], ( UINT_PTR ) DX9_AddRef );
         // DEBUG_MSG(( "DX9_HooksVerify: pDevice->AddRef() re-hooked." LOG_CR));
     }
     if ( pVTable[INTF_Release] == ( UINT_PTR ) s_D3D9_Release )
     {
-        pVTable[INTF_Release] = ( UINT_PTR ) DX9_Release;
+        writeVTableEntry ( &pVTable[INTF_Release], ( UINT_PTR ) DX9_Release );
         // DEBUG_MSG(( "DX9_HooksVerify: pDevice->Release() re-hooked." LOG_CR));
     }
 }
@@ -149,7 +172,8 @@ EXTERN_C HRESULT __declspec ( dllexport ) __stdcall DX9_EndScene ( IDirect3DDevi
 {
     // New EndScene function
     // put back saved code fragment
-    m_Hook_EndScene.SwapOld ( ( void * ) s_D3D9_EndScene );
+    if ( ! s_useMinHook )
+        m_Hook_EndScene.SwapOld ( ( void * ) s_D3D9_EndScene );
 
     // LOG(( "DX9_EndScene: called." LOG_CR));
 
@@ -164,14 +188,15 @@ EXTERN_C HRESULT __declspec ( dllexport ) __stdcall DX9_EndScene ( IDirect3DDevi
     EndScene ( pDevice );
 
     // call real EndScene()
-    HRESULT hRes = s_D3D9_EndScene ( pDevice );
+    HRESULT hRes = s_call_EndScene ( pDevice );
 
     DX9_HooksVerify ( pDevice );
 
     // DEBUG_MSG(( "DX9_EndScene: done." LOG_CR));
 
     // put JMP instruction again
-    m_Hook_EndScene.SwapReset ( ( void * ) s_D3D9_EndScene );
+    if ( ! s_useMinHook )
+        m_Hook_EndScene.SwapReset ( ( void * ) s_D3D9_EndScene );
     return hRes;
 }
 
@@ -179,7 +204,8 @@ EXTERN_C HRESULT __declspec ( dllexport ) __stdcall DX9_Reset ( IDirect3DDevice9
 {
     // New Reset function
     // put back saved code fragment
-    m_Hook_Reset.SwapOld ( ( void * ) s_D3D9_Reset );
+    if ( ! s_useMinHook )
+        m_Hook_Reset.SwapOld ( ( void * ) s_D3D9_Reset );
 
     // LOG(( "DX9_Reset: called." LOG_CR));
 
@@ -188,19 +214,20 @@ EXTERN_C HRESULT __declspec ( dllexport ) __stdcall DX9_Reset ( IDirect3DDevice9
     InvalidateDeviceObjects();
 
     // call real Reset()
-    HRESULT hRes = s_D3D9_Reset ( pDevice, params );
+    HRESULT hRes = s_call_Reset ( pDevice, params );
 
     DX9_HooksVerify ( pDevice );
 
     // DEBUG_MSG(( "DX9_Reset: done." LOG_CR));
 
     // put JMP instruction again
-    m_Hook_Reset.SwapReset ( ( void * ) s_D3D9_Reset );
+    if ( ! s_useMinHook )
+        m_Hook_Reset.SwapReset ( ( void * ) s_D3D9_Reset );
     return hRes;
 }
 
 HRESULT __attribute__ ((noinline)) actuallyDoPresent(IDirect3DDevice9 *pDevice, const RECT *src, const RECT *dest, HWND hwnd, LPVOID unused) {
-	HRESULT hRes = s_D3D9_Present ( pDevice, src, dest, hwnd, unused );
+	HRESULT hRes = s_call_Present ( pDevice, src, dest, hwnd, unused );
 	return hRes;
 }
 
@@ -208,7 +235,8 @@ EXTERN_C HRESULT __declspec ( dllexport ) __stdcall DX9_Present (
     IDirect3DDevice9 *pDevice, const RECT *src, const RECT *dest, HWND hwnd, LPVOID unused )
 {
     // New Present function
-    m_Hook_Present.SwapOld ( ( void * ) s_D3D9_Present );
+    if ( ! s_useMinHook )
+        m_Hook_Present.SwapOld ( ( void * ) s_D3D9_Present );
 
     // DEBUG_TRACE(( "--------------------------------" LOG_CR ));
     // DEBUG_TRACE(( "DX9_Present: called." LOG_CR ));
@@ -232,7 +260,8 @@ EXTERN_C HRESULT __declspec ( dllexport ) __stdcall DX9_Present (
     DX9_HooksVerify ( pDevice );
     // DEBUG_TRACE(( "DX9_Present: done." LOG_CR ));
 
-    m_Hook_Present.SwapReset ( ( void * ) s_D3D9_Present );
+    if ( ! s_useMinHook )
+        m_Hook_Present.SwapReset ( ( void * ) s_D3D9_Present );
     return hRes;
 }
 
@@ -297,7 +326,18 @@ string InitDirectX ( void *hwnd )
     return "";
 }
 
-string HookDirectX()
+// Create and enable one MinHook hook; on success *original receives the trampoline.
+static string installMinHook ( void *target, void *detour, void **original, const char *name )
+{
+    MH_STATUS status = MH_CreateHook ( target, detour, original );
+    if ( status == MH_OK )
+        status = MH_EnableHook ( target );
+    if ( status != MH_OK )
+        return string ( "MinHook " ) + name + " failed: " + MH_StatusString ( status );
+    return "";
+}
+
+string HookDirectX ( bool useMinHook )
 {
     // This function hooks two IDirect3DDevice9 methods, using code overwriting technique.
     // hook IDirect3DDevice9::Present(), using code modifications at run-time.
@@ -316,6 +356,28 @@ string HookDirectX()
     s_D3D9_Reset = ( PFN_DX9_RESET ) ( g_DX9.get_DllInt() + m_nDX9_Reset );
     s_D3D9_EndScene = ( PFN_DX9_ENDSCENE ) ( g_DX9.get_DllInt() + m_nDX9_EndScene );
 
+    s_useMinHook = useMinHook;
+
+    if ( useMinHook )
+    {
+        // MinHook must already be initialized (DllHacks does it for the WindowProc hook)
+        string err;
+        if ( ! ( err = installMinHook ( ( void * ) s_D3D9_Present, ( void * ) DX9_Present,
+                                        ( void ** ) &s_call_Present, "Present" ) ).empty() )
+            return err;
+        if ( ! ( err = installMinHook ( ( void * ) s_D3D9_Reset, ( void * ) DX9_Reset,
+                                        ( void ** ) &s_call_Reset, "Reset" ) ).empty() )
+            return err;
+        if ( ! ( err = installMinHook ( ( void * ) s_D3D9_EndScene, ( void * ) DX9_EndScene,
+                                        ( void ** ) &s_call_EndScene, "EndScene" ) ).empty() )
+            return err;
+        return "";
+    }
+
+    s_call_Present = s_D3D9_Present;
+    s_call_Reset = s_D3D9_Reset;
+    s_call_EndScene = s_D3D9_EndScene;
+
     if ( !m_Hook_Present.InstallHook ( ( void * ) s_D3D9_Present, ( void * ) DX9_Present ) )
         return "m_Hook_Present failed";
 
@@ -333,17 +395,31 @@ void UnhookDirectX()
     // Restore original Reset() and Present()
     if ( m_Hook_AddRef != 0 && s_D3D9_AddRef != 0 )
     {
-        *m_Hook_AddRef = ( UINT_PTR ) s_D3D9_AddRef;
+        writeVTableEntry ( m_Hook_AddRef, ( UINT_PTR ) s_D3D9_AddRef );
     }
     if ( m_Hook_Release != 0 && s_D3D9_Release != 0 )
     {
-        *m_Hook_Release = ( UINT_PTR ) s_D3D9_Release;
+        writeVTableEntry ( m_Hook_Release, ( UINT_PTR ) s_D3D9_Release );
     }
 
     // restore IDirect3D9Device methods
-    m_Hook_Present.RemoveHook ( ( void * ) s_D3D9_Present );
-    m_Hook_Reset.RemoveHook ( ( void * ) s_D3D9_Reset );
-    m_Hook_EndScene.RemoveHook ( ( void * ) s_D3D9_EndScene );
+    if ( s_useMinHook )
+    {
+        void *targets[] = { ( void * ) s_D3D9_Present, ( void * ) s_D3D9_Reset, ( void * ) s_D3D9_EndScene };
+        for ( void *target : targets )
+        {
+            if ( ! target )
+                continue;
+            MH_DisableHook ( target );
+            MH_RemoveHook ( target );
+        }
+    }
+    else
+    {
+        m_Hook_Present.RemoveHook ( ( void * ) s_D3D9_Present );
+        m_Hook_Reset.RemoveHook ( ( void * ) s_D3D9_Reset );
+        m_Hook_EndScene.RemoveHook ( ( void * ) s_D3D9_EndScene );
+    }
 
     InvalidateDeviceObjects();
 }

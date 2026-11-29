@@ -7,6 +7,9 @@ COMMIT_ID=`git rev-parse --short HEAD`
 # the syntax here is dumb as bricks
 BUILDINFO=`printf "$2" | tr '\\x' '/'`
 
+# Main.cpp checks the DLL file for the version code. Keep an explicit marker;
+# GCC may otherwise construct the std::string from split immediate stores.
+printf '__attribute__((used)) static const char EmbeddedVersionCode[] = "%s";\n' "$CODE"
 printf "const Version LocalVersion (\n"
 printf "    \"$CODE\",\n"
 if [ "$CLEAN" != "" ]; then

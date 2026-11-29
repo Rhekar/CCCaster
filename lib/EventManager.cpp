@@ -109,6 +109,35 @@ bool EventManager::poll ( uint64_t timeout )
     return false;
 }
 
+bool EventManager::pollPending ( uint64_t waitTimeout )
+{
+    if ( ! _running )
+        return false;
+
+    timeBeginPeriod ( 1 ); // for select, see comment in SocketManager
+
+    // One select, which returns at the first readable socket or due timer
+    if ( waitTimeout > 0 )
+        checkEvents ( waitTimeout );
+
+    if ( _running )
+        TimerManager::get().check();
+
+    // Each pass processes every ready socket. Leave additional arrivals for the next poll.
+    const unsigned maxDrainPasses = 8;
+    for ( unsigned pass = 0; pass < maxDrainPasses && _running; ++pass )
+        if ( !SocketManager::get().checkReady() )
+            break;
+
+    timeEndPeriod ( 1 ); // for select, see comment in SocketManager
+
+    if ( _running )
+        return true;
+
+    LOG ( "Finished polling" );
+    return false;
+}
+
 void EventManager::startPolling()
 {
     _running = true;

@@ -11,6 +11,7 @@
 #include "CharacterSelect.hpp"
 #include "SpectatorManager.hpp"
 #include "NetplayStates.hpp"
+#include "FrameLimiterMode.hpp"
 
 #include <windows.h>
 #include <ws2tcpip.h>
@@ -257,8 +258,6 @@ struct MainApp
     void startNetplay()
     {
         AutoManager _ ( this, MainUi::getConsoleWindow(), { VK_ESCAPE } );
-
-        _.doDeinit = !EventManager::get().isRunning();
 
         if ( clientMode.isHost() )
         {
@@ -1378,10 +1377,9 @@ struct MainApp
         {
             options.set ( Options::AutoReplaySave, 1 );
         }
-        if ( ui.getConfig().getInteger ( "frameLimiter" ) > 0 )
-        {
-            options.set ( Options::FrameLimiter, 1 );
-        }
+        const auto pacingMode = frameLimiterMode(ui.getConfig().getInteger("frameLimiter"));
+        // The option count carries the stored mode; zero/missing remains current.
+        options.set(Options::FrameLimiter, static_cast<unsigned>(pacingMode));
         if ( ui.getConfig().getInteger ( "stageAnimations" ) > 0 )
         {
             options.set ( Options::StageAnimations, 1 );
@@ -1401,9 +1399,16 @@ struct MainApp
         }
 
 #ifndef RELEASE
-        if ( ! options[Options::StrictVersion] )
+        // Development builds only connect to the same build. Logging builds can turn that off with
+        // strictVersion=0 in config.ini, to play release builds online.
+#ifdef LOGGING
+        const bool strictVersion = ( ui.getConfig().getInteger ( "strictVersion" ) != 0 );
+#else
+        const bool strictVersion = true;
+#endif // LOGGING
+        if ( strictVersion && ! options[Options::StrictVersion] )
             options.set ( Options::StrictVersion, 3 );
-#endif
+#endif // NOT RELEASE
 
         if ( clientMode.isNetplay() )
         {
@@ -1587,6 +1592,10 @@ void runMain ( const IpAddrPort& address, const Serializable& config )
     LOG( "Main wfuc" );
     main.waitForUserConfirmation();
     LOG( "Main End" );
+
+    // Keys pressed in the console window while the game was running are still queued; drop them
+    // so they don't select menu items once the menu returns.
+    FlushConsoleInputBuffer ( GetStdHandle ( STD_INPUT_HANDLE ) );
 }
 
 void runFake ( const IpAddrPort& address, const Serializable& config )

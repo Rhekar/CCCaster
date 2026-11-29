@@ -58,6 +58,12 @@ section('host / keep-alive / expiry / end');
        'dual-stack reply preserves the legacy IPv4 endpoint');
     const ip6 = r.handle({ action: 'host', port: '7000' }, '2001:db8::5');
     ok(r.handle({ action: 'resolve', code: ip6.body.code }, B).body.addr === '[2001:db8::5]:7000', 'IPv6 address bracketed');
+    const address4 = { action: 'address4', code: ip6.body.code, secret: ip6.body.secret };
+    ok(r.handle(address4, '2001:db8::5').status === 400, 'IPv4 registration requires an IPv4 source');
+    ok(r.handle(address4, '192.0.2.46').status === 200, 'register IPv4 address for an IPv6 code');
+    const ipv6FirstReply = r.handle({ action: 'resolve', code: ip6.body.code }, '192.0.2.47').body;
+    ok(ipv6FirstReply.addr === '192.0.2.46:7000' && ipv6FirstReply.addr6 === '[2001:db8::5]:7000',
+       'IPv6-first registration retains both endpoints');
     t += 50_000;
     const ka = r.handle({ action: 'host', port: '46318', code: h.body.code, secret: h.body.secret }, A);
     ok(ka.status === 200 && ka.body.code === h.body.code && !('secret' in ka.body), 'keep-alive ok, no secret echoed');

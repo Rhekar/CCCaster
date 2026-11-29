@@ -15,6 +15,26 @@ void SocketManager::check ( uint64_t timeout )
     if ( ! _initialized )
         return;
 
+    ASSERT ( timeout > 0 );
+
+    timeval tv;
+    tv.tv_sec = timeout / 1000UL;
+    tv.tv_usec = ( timeout * 1000UL ) % 1000000UL;
+
+    checkSockets ( tv );
+}
+
+bool SocketManager::checkReady()
+{
+    if ( ! _initialized )
+        return false;
+
+    timeval tv = { 0, 0 };
+    return checkSockets ( tv ) > 0;
+}
+
+int SocketManager::checkSockets ( timeval& tv )
+{
     if ( _changed )
     {
         for ( Socket *socket : _allocatedSockets )
@@ -42,7 +62,7 @@ void SocketManager::check ( uint64_t timeout )
     }
 
     if ( _activeSockets.empty() )
-        return;
+        return 0;
 
     fd_set readFds, writeFds;
     FD_ZERO ( &readFds );
@@ -56,12 +76,6 @@ void SocketManager::check ( uint64_t timeout )
             FD_SET ( socket->_fd, &readFds );
     }
 
-    ASSERT ( timeout > 0 );
-
-    timeval tv;
-    tv.tv_sec = timeout / 1000UL;
-    tv.tv_usec = ( timeout * 1000UL ) % 1000000UL;
-
     // Note: select should be called between timeBeginPeriod / timeEndPeriod to ensure accurate timeouts
     int count = select ( 0, &readFds, &writeFds, 0, &tv );
 
@@ -69,7 +83,7 @@ void SocketManager::check ( uint64_t timeout )
         THROW_WIN_EXCEPTION ( WSAGetLastError(), "select failed", ERROR_NETWORK_GENERIC );
 
     if ( count == 0 )
-        return;
+        return 0;
 
     ASSERT ( TimerManager::get().isInitialized() == true );
     TimerManager::get().updateNow();
@@ -104,6 +118,8 @@ void SocketManager::check ( uint64_t timeout )
             }
         }
     }
+
+    return count;
 }
 
 void SocketManager::add ( Socket *socket )

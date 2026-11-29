@@ -9,6 +9,7 @@
 #include "StringUtils.hpp"
 #include "NetplayStates.hpp"
 #include "MeltySettingsManager.hpp"
+#include "FrameLimiterMode.hpp"
 
 #include <algorithm>
 #include <iomanip>
@@ -1415,7 +1416,7 @@ void MainUi::settings()
             case 12:
                 _ui->pushInFront ( new ConsoleUi::Menu ( "Experimental Options",
                                                          { 
-                                                            "Disable Caster Frame Limiter", 
+                                                            "Frame pacing",
                                                             "Disable Stage Animations",
                                                             "Adjust BGM Volume",
                                                             "Adjust SFX Volume",
@@ -1428,16 +1429,21 @@ void MainUi::settings()
                     int setting = _ui->top()->resultInt;
 
                     if ( setting == 0 ) {
-                        _ui->pushInFront ( new ConsoleUi::Menu ( "Disable Caster Frame Limiter?",
-                                                                 { "Yes", "No" }, "Cancel" ),
+                        _ui->pushInFront ( new ConsoleUi::Menu ( "Frame pacing (takes effect next launch)",
+                                                                 { "Current Caster (default)", "Original game",
+                                                                   "Deadline + high-resolution timer", "Deadline + Sleep",
+                                                                   "Deadline at frame start + input wait",
+                                                                   "Deadline at frame start, no input wait",
+                                                                   "Deadline at Present + input wait",
+                                                                   "Deadline at Present, no input wait" }, "Cancel" ),
                                            { 0, 0 }, true ); // Don't expand but DO clear top
 
-                        _ui->top<ConsoleUi::Menu>()->setPosition ( ( _config.getInteger ( "frameLimiter" ) + 1 ) % 2 );
+                        _ui->top<ConsoleUi::Menu>()->setPosition ( static_cast<unsigned>(frameLimiterMode(_config.getInteger("frameLimiter"))) );
                         _ui->popUntilUserInput();
 
-                        if ( _ui->top()->resultInt >= 0 && _ui->top()->resultInt <= 1 )
+                        if ( _ui->top()->resultInt >= 0 && _ui->top()->resultInt <= 7 )
                             {
-                                _config.setInteger ( "frameLimiter", ( _ui->top()->resultInt + 1 ) % 2 );
+                                _config.setInteger ( "frameLimiter", _ui->top()->resultInt );
                                 saveConfig();
                             }
 
@@ -1719,6 +1725,10 @@ void MainUi::initialize()
     _config.setInteger ( "autoCheckUpdates", 1 );
     _config.setInteger ( "autoReplaySave", 1 );
     _config.setInteger ( "frameLimiter", 0 );
+#ifdef LOGGING
+    // 0 lets this logging build connect to other builds (see MainApp)
+    _config.setInteger ( "strictVersion", 1 );
+#endif
     _config.setInteger ( "stageAnimations", 0 );
     _config.setString ( "matchmakingRegion", "NA West" );
     _config.setDouble ( "heldStartDuration", 1.5 );
