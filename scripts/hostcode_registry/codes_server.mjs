@@ -15,6 +15,8 @@
 //   GET /hc?action=host&code=C&secret=S[...]              -> {code, ttl}          keep-alive (pc: signed, may set stream)
 //   GET /hc?action=end&code=C&secret=S                    -> {ok:true}            (pc: signed)
 //   GET /hc?action=resolve&code=C  -> {proto:'cc', addr} | {proto:'pc', room[, stream]}   live codes only, guarded
+//   GET /hc?action=check&code=C    -> {live:true, proto, state} | 404     guarded; never an address
+//   (with X-HC-Taxi: 1, which only the Worker adds after Taxi's key: action=check&codes=A,B,... -> {live: {A: {proto, state}}})
 // A code lives --ttl seconds (60) after its create or last keep-alive; clients keep alive every 20 s, so a host that
 // stops refreshing (crash, network loss) loses its code within a minute.
 // Website only (requests with X-HC-Site: 1, which a website's own proxy adds; never expose them directly):
@@ -294,6 +296,27 @@ export function createRegistry({ allocator = createMemoryAllocator(), guard = cr
             if (r.proto === 'pc') return { status: 200, body: r.stream ? { proto: 'pc', room: r.room, stream: r.stream } : { proto: 'pc', room: r.room } };
             return { status: 200, body: { proto: 'cc', addr: r.addr, ...(r.addr6 ? { addr6: r.addr6 } : {}) } };
         }
+        if (action === 'check') {
+            // live or not, never an address (user 2026-11-16: Taxi, the Discord LFG bot, lists a host from a code posted
+            // with @Taxi once the code is live, and drops it when the code ends). Taxi's calls (X-HC-Taxi: 1, which only the
+            // Worker adds, after Taxi's key): up to 10 codes a call, no guard. Anyone else: one code, guarded as resolve.
+            const info = (r) => ({ proto: r.proto, state: r.state === 'm' ? 'match' : r.state === 'w' ? 'waiting' : null });
+            if (req.taxi) {
+                const list = String(p.codes || p.code || '').split(',').map(normalizeCode).filter(Boolean).slice(0, 10);
+                if (!list.length) return bad('bad code');
+                const live = {};
+                for (const code of list) { const r = allocator.valid(code) ? allocator.get(code) : undefined; if (r) live[code] = info(r); }
+                stats.checkTaxi = (stats.checkTaxi || 0) + 1;
+                return { status: 200, body: { live } };
+            }
+            const v = guard.admit(ip, now);
+            if (!v.allow) { stats.throttled++; return { status: 429, body: { error: 'throttled', retryAfterMs: v.retryAfterMs } }; }
+            const code = normalizeCode(p.code);
+            const r = allocator.valid(code) ? allocator.get(code) : undefined;
+            if (!r) { guard.recordMiss(ip, now); return { status: 404, body: { error: 'not_found' } }; }
+            guard.recordHit(ip, now);
+            return { status: 200, body: { live: true, ...info(r) } };
+        }
         return bad('bad action');
     }
     return { handle, stats, allocator, guard, sweep: () => { allocator.sweep(clock()); guard.sweep(clock()); } };
@@ -317,7 +340,7 @@ export function createServer({ registry = createRegistry(), path = '/hc', trustP
             const q = req.url.indexOf('?');
             out = registry.handle(Object.fromEntries(u.searchParams), sourceIp(req, trustProxy),
                                   { method: req.method, path: u.pathname, rawQuery: q < 0 ? '' : req.url.slice(q + 1),
-                                    header: req.headers['x-hc-auth'] || '', site: req.headers['x-hc-site'] === '1' });
+                                    header: req.headers['x-hc-auth'] || '', site: req.headers['x-hc-site'] === '1', taxi: req.headers['x-hc-taxi'] === '1' });
         }
         const body = JSON.stringify(out.body);
         res.writeHead(out.status, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body),

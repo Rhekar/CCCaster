@@ -269,5 +269,26 @@ section('HTTP front end (loopback)');
     server.close();
 }
 
+// ---- check (Taxi, user 2026-11-16): live or not, never an address
+{
+    const R = mk();
+    const h = R.handle({ action: 'host', port: '46318' }, '198.51.100.9').body;
+    R.handle({ action: 'host', code: h.code, secret: h.secret, st: 'm' }, '198.51.100.9');
+    const c = R.handle({ action: 'check', code: h.code.toLowerCase() }, '203.0.113.50');
+    ok(c.status === 200 && c.body.live === true && c.body.state === 'match' && c.body.proto === 'cc' && !JSON.stringify(c.body).includes('198.51'), 'check: live code -> live + state, no address');
+    ok(R.handle({ action: 'check', code: 'ZZZZ' }, '203.0.113.50').status === 404, 'check: dead code 404');
+    let locked = false;
+    for (let i = 0; i < 12; i++) if (R.handle({ action: 'check', code: 'ZZZ' + 'ABCDEFGHJKLM'[i] }, '203.0.113.51').status === 429) locked = true;
+    ok(locked, 'check without Taxi: guarded like resolve (misses lock out)');
+    const t = R.handle({ action: 'check', codes: `PLAY,${h.code},ZZZZ,${h.code.toLowerCase()}` }, '203.0.113.52', { taxi: true });
+    ok(t.status === 200 && Object.keys(t.body.live).length === 1 && t.body.live[h.code].state === 'match' && !JSON.stringify(t.body).includes('198.51'), 'check as Taxi: several codes, only live ones, no address');
+    let tl = false;
+    for (let i = 0; i < 40; i++) if (R.handle({ action: 'check', codes: 'WORD,HELP,GAME' }, '203.0.113.53', { taxi: true }).status !== 200) tl = true;
+    ok(!tl, 'check as Taxi: never throttled');
+    ok(R.handle({ action: 'check', codes: Array(15).fill(h.code).join(',') }, '203.0.113.53', { taxi: true }).status === 200, 'check as Taxi: over 10 codes cut to 10');
+    R.handle({ action: 'end', code: h.code, secret: h.secret }, '198.51.100.9');
+    ok(Object.keys(R.handle({ action: 'check', codes: h.code }, '203.0.113.52', { taxi: true }).body.live).length === 0, 'check as Taxi: an ended code is gone');
+}
+
 console.log(`${passes} passed, ${fails} failed`);
 process.exit(fails ? 1 : 0);
